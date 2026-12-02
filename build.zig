@@ -1664,6 +1664,44 @@ pub fn build(b: *std.Build) void {
         v2_poc_zpq_test_step.dependOn(&run_v2_poc_zpq_tests.step);
     }
 
+    // ── v2 proof-of-concept: zsv-backed read_zsv (zsv dependency, isolated) ─────────────────────
+    // Same full-isolation reasoning as zpq/zio above: the only place in the project pulling in
+    // `zsv`, `lazy = true` in build.zig.zon, nothing else affected if it fails to fetch or
+    // build. See src/functions/read_zsv_v2.zig's own doc comment for why it re-implements the
+    // header-cell grammar itself rather than reaching into zsv's unexported internals.
+    if (b.lazyDependency("zsv", .{ .target = target, .optimize = optimize })) |zsv_dep| {
+        const read_zsv_v2_mod = b.createModule(.{
+            .root_source_file = b.path("src/functions/read_zsv_v2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "duckdb_v2_api", .module = duckdb_v2_dynamic_mod },
+                .{ .name = "v2_helpers", .module = v2_helpers_mod },
+                .{ .name = "zsv", .module = zsv_dep.module("zsv") },
+            },
+        });
+
+        const v2_poc_zsv_lib = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = "zig_ext_v2_poc_zsv",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ext/init_v2_poc_zsv.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        v2_poc_zsv_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
+        v2_poc_zsv_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+        v2_poc_zsv_lib.root_module.addImport("read_zsv_v2", read_zsv_v2_mod);
+        v2_poc_zsv_lib.root_module.link_libc = true;
+
+        const v2_poc_zsv_output = addDuckdbExtensionMetadata(b, v2_poc_zsv_lib, "zig_ext_v2_poc_zsv", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+        const install_v2_poc_zsv = b.addInstallFile(v2_poc_zsv_output, "lib/zig_ext_v2_poc_zsv.duckdb_extension");
+
+        const v2_poc_zsv_step = b.step("v2-poc-zsv", "Build the zsv-backed read_zsv v2 proof-of-concept .duckdb_extension file");
+        v2_poc_zsv_step.dependOn(&install_v2_poc_zsv.step);
+    }
+
     // ── v2 proof-of-concept: zio as a second `std.Io` backend (zio dependency, isolated) ───────
     // Same full-isolation reasoning as braille/stipple above: the only place in the project
     // pulling in `zio`, `lazy = true` in build.zig.zon, nothing else affected if it fails to

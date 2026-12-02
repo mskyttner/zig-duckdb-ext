@@ -247,6 +247,16 @@
             .hash = "zarrow-0.0.2-I8BLE0uOTgDQAtAvsgOOCmJgZu10cSYsaqPgFSjXyGe7",
             .lazy = true,
         },
+        // Csv whose header row carries a type/index/partition map (jangorecki/zsv), needed only
+        // by the v2-poc `zig_v2_read_zsv` demo (src/ext/init_v2_poc_zsv.zig). Exposes a real
+        // Zig module (`addModule("zsv", ...)`, not just a C shim), MIT-licensed. `lazy = true`,
+        // same full-isolation reasoning as `zignal`/`zigcv`/`zio`/`zpq` above. Pinned to
+        // `master`'s HEAD at the time this was added (no tagged release yet).
+        .zsv = .{
+            .url = "git+https://codeberg.org/jangorecki/zsv#6bc167977851ad09442ea577cbc7650b41d6b2ad",
+            .hash = "N-V-__8AAJ0qAQBJUbjA2uLu5W5f-1CJGoeRAEl-ka8QBi4D",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
