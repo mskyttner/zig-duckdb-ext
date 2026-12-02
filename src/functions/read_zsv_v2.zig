@@ -139,6 +139,7 @@ fn unescape(allocator: std.mem.Allocator, f: Field) ![]const u8 {
 const ParsedCell = struct {
     name: []const u8,
     type: ?ZsvType,
+    is_partition: bool,
 };
 
 /// SPEC.md's "Header" grammar, parsed from the right as it says a reader must, since `NAME`
@@ -151,19 +152,23 @@ const ParsedCell = struct {
 fn parseHeaderCell(cell: []const u8, is_first: bool) ParsedCell {
     var rest = cell;
     if (is_first) {
-        if (!std.mem.endsWith(u8, rest, "~zsv")) return .{ .name = cell, .type = null };
+        if (!std.mem.endsWith(u8, rest, "~zsv")) return .{ .name = cell, .type = null, .is_partition = false };
         rest = rest[0 .. rest.len - 4];
-        const ver_tilde = std.mem.lastIndexOfScalar(u8, rest, '~') orelse return .{ .name = rest, .type = null };
+        const ver_tilde = std.mem.lastIndexOfScalar(u8, rest, '~') orelse return .{ .name = rest, .type = null, .is_partition = false };
         rest = rest[0..ver_tilde]; // NAME~COLMETA
     }
+    var is_partition = false;
     if (std.mem.endsWith(u8, rest, "}")) {
-        if (std.mem.lastIndexOf(u8, rest, "-partition{")) |idx| rest = rest[0..idx];
+        if (std.mem.lastIndexOf(u8, rest, "-partition{")) |idx| {
+            rest = rest[0..idx];
+            is_partition = true;
+        }
     }
     if (std.mem.endsWith(u8, rest, "-index")) rest = rest[0 .. rest.len - "-index".len];
-    const type_tilde = std.mem.lastIndexOfScalar(u8, rest, '~') orelse return .{ .name = rest, .type = null };
+    const type_tilde = std.mem.lastIndexOfScalar(u8, rest, '~') orelse return .{ .name = rest, .type = null, .is_partition = is_partition };
     const name = rest[0..type_tilde];
     const type_str = rest[type_tilde + 1 ..];
-    return .{ .name = name, .type = if (type_str.len == 0) null else ZsvType.parse(type_str) };
+    return .{ .name = name, .type = if (type_str.len == 0) null else ZsvType.parse(type_str), .is_partition = is_partition };
 }
 
 /// A column's decoded values, one per row, columnar. Signed widths up to i64 and unsigned
@@ -187,6 +192,19 @@ const Column = struct {
 const BindData = struct {
     columns: []Column,
     row_count: usize,
+    /// Owned; kept alive past `bind` because `initGlobal` opens the file itself (the actual
+    /// decode is deferred that far — see `initGlobal`'s own doc comment for why).
+    path: []const u8,
+    /// Owned. The explicit `partition` SQL argument, if the caller gave one. When this is
+    /// non-null, filter pushdown declines entirely (see `filterPushdown`) rather than trying
+    /// to reconcile an explicit argument with a filter-derived one.
+    explicit_partition: ?[]const u8,
+    /// Owned. Starts as a copy of `explicit_partition`; a matched, accepted filter overwrites
+    /// it (see `filterPushdown`). What `initGlobal` actually passes to `zsv.run`.
+    partition: ?[]const u8,
+    /// The declared column index of the column marked `-partition{...}` in the header, if any
+    /// — `filterPushdown` only narrows a filter against this column.
+    partition_column_index: ?usize,
 };
 
 fn destroyBindData(ptr: *anyopaque) callconv(.c) void {
@@ -206,6 +224,9 @@ fn destroyBindData(ptr: *anyopaque) callconv(.c) void {
         std.heap.c_allocator.free(col.name);
     }
     std.heap.c_allocator.free(data.columns);
+    std.heap.c_allocator.free(data.path);
+    if (data.explicit_partition) |p| std.heap.c_allocator.free(p);
+    if (data.partition) |p| std.heap.c_allocator.free(p); // always its own allocation, never aliases explicit_partition
     std.heap.c_allocator.destroy(data);
 }
 
@@ -399,6 +420,10 @@ fn allocColumnData(zsv_type: ?ZsvType, row_count: usize) !ColumnData {
     };
 }
 
+/// Declares columns and types only — the actual decode is deferred to `initGlobal`, which
+/// runs after `filterPushdown` has had a chance to narrow `partition` from a `WHERE` clause
+/// (see that callback's own doc comment for why: by the time `bind` returns, the real work
+/// would already be done, too early for a filter discovered afterward to still help).
 fn bind(
     info: v2.duckdb_v2_function_bind_info_handle,
     result: v2.duckdb_v2_table_function_bind_info_handle,
@@ -409,68 +434,261 @@ fn bind(
 
     // `path` has no default (see `register`), so DuckDB never calls `bind` with it NULL.
     const path = (copyOptionalArgString(info, 0, err) catch return) orelse return;
-    defer std.heap.c_allocator.free(path);
-    const partition = copyOptionalArgString(info, 1, err) catch return;
-    defer if (partition) |p| std.heap.c_allocator.free(p);
+    const explicit_partition = copyOptionalArgString(info, 1, err) catch {
+        std.heap.c_allocator.free(path);
+        return;
+    };
 
     const header = readHeaderCells(io, path) catch |e| {
         failWith(err, @errorName(e));
+        std.heap.c_allocator.free(path);
+        if (explicit_partition) |p| std.heap.c_allocator.free(p);
         return;
     };
     defer std.heap.c_allocator.free(header.owned_line);
     defer std.heap.c_allocator.free(header.cells);
 
-    const columns = std.heap.c_allocator.alloc(Column, header.cells.len) catch return;
+    const columns = std.heap.c_allocator.alloc(Column, header.cells.len) catch {
+        std.heap.c_allocator.free(path);
+        if (explicit_partition) |p| std.heap.c_allocator.free(p);
+        return;
+    };
     var declared: usize = 0;
-    errdefer {
-        for (columns[0..declared]) |col| std.heap.c_allocator.free(col.name);
-        std.heap.c_allocator.free(columns);
-    }
+    var partition_column_index: ?usize = null;
     for (header.cells, 0..) |cell, i| {
         const type_id: v2.DUCKDB_V2_LOGICAL_TYPE_ID = if (cell.type) |t| t.duckdbTypeId() else .LOGICAL_TYPE_ID_VARCHAR;
         var duck_type: v2.duckdb_v2_logical_type_handle = undefined;
-        if (helpers.createTypeFromId(context, type_id, &duck_type, err) != .ERROR_NONE) return;
+        if (helpers.createTypeFromId(context, type_id, &duck_type, err) != .ERROR_NONE) break;
         defer _ = v2.duckdb_v2_logical_type_destroy(&duck_type);
-        const name = std.heap.c_allocator.dupe(u8, cell.name) catch return;
+        const name = std.heap.c_allocator.dupe(u8, cell.name) catch break;
         const col_name = helpers.str(name);
         if (v2.duckdb_v2_table_function_bind_add_result_column(result, &col_name, duck_type, err) != .ERROR_NONE) {
             std.heap.c_allocator.free(name);
-            return;
+            break;
         }
-        columns[i] = .{ .name = name, .zsv_type = cell.type, .data = undefined, .is_null = &.{} };
+        // Empty placeholders — `initGlobal` replaces these once it knows the real row count.
+        // `destroyBindData` must always find something freeable here, even for a query that
+        // never executes past `bind` (e.g. EXPLAIN): never leave these `undefined`.
+        columns[i] = .{
+            .name = name,
+            .zsv_type = cell.type,
+            .data = allocColumnData(cell.type, 0) catch break,
+            .is_null = std.heap.c_allocator.alloc(bool, 0) catch break,
+        };
         declared += 1;
+        if (cell.is_partition) partition_column_index = i;
+    }
+    if (declared != header.cells.len) {
+        for (columns[0..declared]) |col| {
+            std.heap.c_allocator.free(col.name);
+            std.heap.c_allocator.free(col.is_null);
+            switch (col.data) {
+                .bools => |a| std.heap.c_allocator.free(a),
+                .ints => |a| std.heap.c_allocator.free(a),
+                .big_uints => |a| std.heap.c_allocator.free(a),
+                .floats => |a| std.heap.c_allocator.free(a),
+                .strs => |a| std.heap.c_allocator.free(a),
+            }
+        }
+        std.heap.c_allocator.free(columns);
+        std.heap.c_allocator.free(path);
+        if (explicit_partition) |p| std.heap.c_allocator.free(p);
+        return;
     }
 
-    const bytes = (runZsv(io, path, partition, err) catch |e| {
-        failWith(err, @errorName(e));
-        return;
-    }) orelse return; // runZsv already set err with zsv's own reason
-    defer std.heap.c_allocator.free(bytes);
-
-    const row_count = countDataRows(bytes);
-    for (columns) |*col| {
-        col.is_null = std.heap.c_allocator.alloc(bool, row_count) catch return;
-        col.data = allocColumnData(col.zsv_type, row_count) catch return;
-    }
-    decodeRowsFromBytes(bytes, columns) catch |e| {
-        failWith(err, @errorName(e));
-        return;
-    };
-
-    if (v2.duckdb_v2_table_function_bind_set_cardinality(result, row_count, true, err) != .ERROR_NONE) return;
-
+    const partition_copy = if (explicit_partition) |p| std.heap.c_allocator.dupe(u8, p) catch null else null;
     const data = std.heap.c_allocator.create(BindData) catch return;
-    data.* = .{ .columns = columns, .row_count = row_count };
+    data.* = .{
+        .columns = columns,
+        .row_count = 0,
+        .path = path,
+        .explicit_partition = explicit_partition,
+        .partition = partition_copy,
+        .partition_column_index = partition_column_index,
+    };
     var boxed: v2.duckdb_v2_opaque = .{ .ptr = data, .destroy = destroyBindData, .equals = null };
     _ = v2.duckdb_v2_function_bind_set_bind_data(info, &boxed, err);
 }
 
+/// Narrows `bind_data.partition` from a `WHERE` filter on the file's own partition column,
+/// when the caller didn't already pass an explicit `partition` argument. Only `=` and `IN`
+/// are translated — never a range (`BETWEEN`, `<`, `>=`, ...). SPEC.md is explicit that zsv's
+/// partition blocks "need not be sorted": its own `a..b` syntax means "the blocks from `a` to
+/// `b` *in file order*", not "values between a and b". Translating a SQL range filter onto
+/// that syntax would silently return wrong (incomplete) results for a file whose blocks
+/// aren't stored in value order — unlike `=`/`IN`, which select by value regardless of block
+/// order and are always exact.
+fn filterPushdown(
+    info: v2.duckdb_v2_table_function_filter_pushdown_info_handle,
+    context: v2.duckdb_v2_context_handle,
+    err: *v2.duckdb_v2_error_info_handle,
+) callconv(.c) void {
+    _ = context;
+    var bind_data_ptr: ?*anyopaque = null;
+    if (v2.duckdb_v2_table_function_filter_pushdown_get_bind_data(info, &bind_data_ptr, err) != .ERROR_NONE) return;
+    // SAFETY: `bind` stored a `BindData` as this function's bind data.
+    const bind_data: *BindData = @ptrCast(@alignCast(bind_data_ptr.?));
+
+    if (bind_data.explicit_partition != null) return; // caller already chose; don't second-guess it
+    const partition_col = bind_data.partition_column_index orelse return; // no partition column at all
+    if (bind_data.partition != null) return; // already narrowed by an earlier pushdown call
+
+    var filter_count: u64 = 0;
+    if (v2.duckdb_v2_table_function_filter_pushdown_get_filter_count(info, &filter_count, err) != .ERROR_NONE) return;
+
+    for (0..filter_count) |i| {
+        var filter: v2.duckdb_v2_expression_handle = undefined;
+        if (v2.duckdb_v2_table_function_filter_pushdown_get_filter(info, i, &filter, err) != .ERROR_NONE) continue;
+        var ftype: v2.DUCKDB_V2_EXPRESSION_TYPE = undefined;
+        if (v2.duckdb_v2_expression_get_type(filter, &ftype, err) != .ERROR_NONE) continue;
+
+        const partition_str = switch (ftype) {
+            .EXPRESSION_TYPE_COMPARE_EQUAL => equalPartitionValue(info, filter, partition_col, err),
+            .EXPRESSION_TYPE_COMPARE_IN => inPartitionValues(info, filter, partition_col, err),
+            else => null,
+        } orelse continue;
+
+        bind_data.partition = partition_str;
+        _ = v2.duckdb_v2_table_function_filter_pushdown_accept(info, i, err);
+        return; // one matched filter is enough; a second would need intersecting value sets
+    }
+}
+
+/// A raw `EXPRESSION_TYPE_BOUND_COLUMN_REF` index indexes the columns a query's filters
+/// reference, not our own declared columns — `get_column_index` resolves it to our index
+/// (the one `partition_col` is already in).
+fn resolvedColumnIndex(info: v2.duckdb_v2_table_function_filter_pushdown_info_handle, raw_index: u64, err: *v2.duckdb_v2_error_info_handle) ?u64 {
+    var resolved: u64 = undefined;
+    if (v2.duckdb_v2_table_function_filter_pushdown_get_column_index(info, raw_index, &resolved, err) != .ERROR_NONE) return null;
+    return resolved;
+}
+
+/// `col = const` or `const = col` on `partition_col` → the constant's text, owned. `null` if
+/// this filter isn't that shape at all.
+fn equalPartitionValue(info: v2.duckdb_v2_table_function_filter_pushdown_info_handle, filter: v2.duckdb_v2_expression_handle, partition_col: usize, err: *v2.duckdb_v2_error_info_handle) ?[]const u8 {
+    var left: v2.duckdb_v2_expression_handle = undefined;
+    var right: v2.duckdb_v2_expression_handle = undefined;
+    if (v2.duckdb_v2_expression_get_child(filter, 0, &left, err) != .ERROR_NONE) return null;
+    if (v2.duckdb_v2_expression_get_child(filter, 1, &right, err) != .ERROR_NONE) return null;
+
+    const value = columnMatchConstant(info, left, right, partition_col, err) orelse
+        columnMatchConstant(info, right, left, partition_col, err) orelse return null;
+    return valueToOwnedString(value, err);
+}
+
+/// If `maybe_col` is a reference to `partition_col` and `maybe_const` is a constant, that
+/// constant's value; else `null`.
+fn columnMatchConstant(info: v2.duckdb_v2_table_function_filter_pushdown_info_handle, maybe_col: v2.duckdb_v2_expression_handle, maybe_const: v2.duckdb_v2_expression_handle, partition_col: usize, err: *v2.duckdb_v2_error_info_handle) ?v2.duckdb_v2_value_handle {
+    var col_type: v2.DUCKDB_V2_EXPRESSION_TYPE = undefined;
+    if (v2.duckdb_v2_expression_get_type(maybe_col, &col_type, err) != .ERROR_NONE) return null;
+    if (col_type != .EXPRESSION_TYPE_BOUND_COLUMN_REF) return null;
+    var raw_col_index: u64 = undefined;
+    if (v2.duckdb_v2_expression_column_ref_get_index(maybe_col, &raw_col_index, err) != .ERROR_NONE) return null;
+    const col_index = resolvedColumnIndex(info, raw_col_index, err) orelse return null;
+    if (col_index != partition_col) return null;
+
+    var const_type: v2.DUCKDB_V2_EXPRESSION_TYPE = undefined;
+    if (v2.duckdb_v2_expression_get_type(maybe_const, &const_type, err) != .ERROR_NONE) return null;
+    if (const_type != .EXPRESSION_TYPE_VALUE_CONSTANT) return null;
+    var value: v2.duckdb_v2_value_handle = undefined;
+    if (v2.duckdb_v2_expression_constant_get_value(maybe_const, &value, err) != .ERROR_NONE) return null;
+    return value;
+}
+
+/// `col IN (v1, v2, ...)` on `partition_col` → "v1,v2,..." (zsv's own value-list syntax),
+/// owned. `null` if this filter isn't that shape at all.
+fn inPartitionValues(info: v2.duckdb_v2_table_function_filter_pushdown_info_handle, filter: v2.duckdb_v2_expression_handle, partition_col: usize, err: *v2.duckdb_v2_error_info_handle) ?[]const u8 {
+    var child_count: u64 = undefined;
+    if (v2.duckdb_v2_expression_get_child_count(filter, &child_count, err) != .ERROR_NONE) return null;
+    if (child_count < 2) return null;
+    var tested: v2.duckdb_v2_expression_handle = undefined;
+    if (v2.duckdb_v2_expression_get_child(filter, 0, &tested, err) != .ERROR_NONE) return null;
+    var tested_type: v2.DUCKDB_V2_EXPRESSION_TYPE = undefined;
+    if (v2.duckdb_v2_expression_get_type(tested, &tested_type, err) != .ERROR_NONE) return null;
+    if (tested_type != .EXPRESSION_TYPE_BOUND_COLUMN_REF) return null;
+    var raw_tested_index: u64 = undefined;
+    if (v2.duckdb_v2_expression_column_ref_get_index(tested, &raw_tested_index, err) != .ERROR_NONE) return null;
+    const tested_index = resolvedColumnIndex(info, raw_tested_index, err) orelse return null;
+    if (tested_index != partition_col) return null;
+
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(std.heap.c_allocator);
+    for (1..child_count) |i| {
+        var candidate: v2.duckdb_v2_expression_handle = undefined;
+        if (v2.duckdb_v2_expression_get_child(filter, i, &candidate, err) != .ERROR_NONE) return null;
+        var candidate_type: v2.DUCKDB_V2_EXPRESSION_TYPE = undefined;
+        if (v2.duckdb_v2_expression_get_type(candidate, &candidate_type, err) != .ERROR_NONE) return null;
+        if (candidate_type != .EXPRESSION_TYPE_VALUE_CONSTANT) return null;
+        var value: v2.duckdb_v2_value_handle = undefined;
+        if (v2.duckdb_v2_expression_constant_get_value(candidate, &value, err) != .ERROR_NONE) return null;
+        const text = valueToOwnedString(value, err) orelse return null;
+        defer std.heap.c_allocator.free(text);
+        if (i > 1) list.append(std.heap.c_allocator, ',') catch return null;
+        list.appendSlice(std.heap.c_allocator, text) catch return null;
+    }
+    return list.toOwnedSlice(std.heap.c_allocator) catch null;
+}
+
+/// `value`'s plain textual form, owned — zsv's partition values are bare text (e.g. `2024`,
+/// never quoted), so `duckdb_v2_value_to_string`'s "human-readable" rendering is exactly what
+/// a numeric partition column needs. Not attempted for a `str` partition column — SQL text
+/// values can contain the separators zsv's own `--partition` syntax uses, and getting that
+/// escaping right isn't worth it for what's already a narrow optimization.
+fn valueToOwnedString(value: v2.duckdb_v2_value_handle, err: *v2.duckdb_v2_error_info_handle) ?[]const u8 {
+    var buf: [128]u8 = undefined;
+    var len: u64 = undefined;
+    if (v2.duckdb_v2_value_to_string(value, &buf, buf.len, &len, err) != .ERROR_NONE) return null;
+    if (len >= buf.len) return null; // truncated; decline rather than risk a malformed partition string
+    if (std.mem.indexOfAny(u8, buf[0..len], "%{}|@~\",")) |_| return null; // needs escaping zsv's syntax doesn't get from us
+    return std.heap.c_allocator.dupe(u8, buf[0..len]) catch null;
+}
+
+/// Decodes the whole (now possibly partition-pruned) file — deferred this far specifically so
+/// `filterPushdown` has already run and had its chance to narrow `bind_data.partition` from a
+/// `WHERE` clause before this, the actually expensive step, happens.
 fn initGlobal(
     info: v2.duckdb_v2_table_function_init_global_info_handle,
     context: v2.duckdb_v2_context_handle,
     err: *v2.duckdb_v2_error_info_handle,
 ) callconv(.c) void {
     _ = context;
+    var bind_data_ptr: ?*anyopaque = null;
+    if (v2.duckdb_v2_table_function_init_global_get_bind_data(info, &bind_data_ptr, err) != .ERROR_NONE) return;
+    // SAFETY: `bind` stored a `BindData` as this function's bind data.
+    const bind_data: *BindData = @ptrCast(@alignCast(bind_data_ptr.?));
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const partition = bind_data.partition orelse bind_data.explicit_partition;
+    const bytes = (runZsv(io, bind_data.path, partition, err) catch |e| {
+        failWith(err, @errorName(e));
+        return;
+    }) orelse return; // runZsv already set err with zsv's own reason
+    defer std.heap.c_allocator.free(bytes);
+
+    const row_count = countDataRows(bytes);
+    for (bind_data.columns) |*col| {
+        const new_is_null = std.heap.c_allocator.alloc(bool, row_count) catch return;
+        const new_data = allocColumnData(col.zsv_type, row_count) catch {
+            std.heap.c_allocator.free(new_is_null);
+            return;
+        };
+        std.heap.c_allocator.free(col.is_null);
+        switch (col.data) {
+            .bools => |a| std.heap.c_allocator.free(a),
+            .ints => |a| std.heap.c_allocator.free(a),
+            .big_uints => |a| std.heap.c_allocator.free(a),
+            .floats => |a| std.heap.c_allocator.free(a),
+            .strs => |a| std.heap.c_allocator.free(a), // empty placeholder; no elements to free individually
+        }
+        col.is_null = new_is_null;
+        col.data = new_data;
+    }
+    decodeRowsFromBytes(bytes, bind_data.columns) catch |e| {
+        failWith(err, @errorName(e));
+        return;
+    };
+    bind_data.row_count = row_count;
+
     const state = std.heap.c_allocator.create(GlobalState) catch return;
     state.* = .{ .pos = 0 };
     var boxed: v2.duckdb_v2_opaque = .{ .ptr = state, .destroy = destroyGlobalState, .equals = null };
@@ -623,6 +841,9 @@ pub fn register(input: *const v2.duckdb_v2_extension_input) !void {
 
     if (v2.duckdb_v2_table_function_set_bind_callback(function, &bind, err) != .ERROR_NONE) {
         return error.FailedToSetBindCallback;
+    }
+    if (v2.duckdb_v2_table_function_set_filter_pushdown_callback(function, &filterPushdown, err) != .ERROR_NONE) {
+        return error.FailedToSetFilterPushdownCallback;
     }
     if (v2.duckdb_v2_table_function_set_init_global_callback(function, &initGlobal, err) != .ERROR_NONE) {
         return error.FailedToSetInitGlobalCallback;
