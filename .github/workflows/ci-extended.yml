@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: "0.17.0"
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   # The embedding recipe is a program that hosts DuckDB: it links DuckDB's static libraries (a large download that the
@@ -87,6 +87,10 @@ jobs:
           exit 1
       - run: zig build dist-v2 -Doptimize=ReleaseSafe
       - run: zig build verify-dist-v2
+      # Same as above, against the real v2.0.1 API bindings and the real v2.0.1 CLI — see
+      # docs/rationale/0010's 2026-12-03 addendum.
+      - run: zig build dist-v2-v2-0-1 -Doptimize=ReleaseSafe
+      - run: zig build verify-dist-v2-v2-0-1
 
   # Builds the real wasm32-emscripten SIDE_MODULE and loads it for real inside the latest
   # "loadable" engine build from each of the two duckdb-wasm forks this project has verified
@@ -135,7 +139,9 @@ jobs:
             repo: duckdb/duckdb-wasm
             emsdk_version: "6.0.9"
             wasm_step: "wasm-ext-eh"
-            platform: "wasm_eh"
+            # Installed under lib/wasm_base/, not lib/wasm_eh/: duckdb-wasm 2.0's stable docs
+            # name this platform's string "wasm_base" (see build.zig's WasmVariant doc comment).
+            platform: "wasm_base"
             allow_failure: true
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +154,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      # The first fetch of a cold cache is where a network blip fails a job (a DNS failure took down one). Listing the steps
+      # runs the build script, which asks for the dependencies, lazy ones included, and fetches them: retried here, apart from
+      # the build, so that a failure of the build itself is not retried. (`zig build --fetch` would fetch only the eager ones.)
+      - name: Fetch the dependencies (with retries)
+        run: |
+          for attempt in 1 2 3; do
+            zig build -l > /dev/null && exit 0
+            echo "fetch failed (attempt $attempt)"; sleep 20
+          done
+          exit 1
 
       - name: Build the wasm32-emscripten SIDE_MODULE
         run: zig build ${{ matrix.wasm_step }} -Demcc-path="$(command -v emcc)"

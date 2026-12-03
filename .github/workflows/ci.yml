@@ -21,7 +21,7 @@ concurrency:
 
 env:
   # The same version as release.yml; build.zig.zon's minimum is lower, but the code needs 0.17.
-  ZIG_VERSION: "0.17.0"
+  ZIG_VERSION: "0.17.1"
   # The v1 extension's SQL tests run the `duckdb` on the PATH (the v2 suites use a CLI that the build fetches), and
   # it is the version release.yml publishes for.
   DUCKDB_V1_VERSION: "v1.5.6"

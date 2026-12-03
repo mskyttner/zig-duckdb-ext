@@ -16,6 +16,7 @@
 const std = @import("std");
 const v2_values = @import("v2_values");
 const v2 = @import("duckdb_v2_api");
+const build_options = @import("build_options");
 const helpers = @import("v2_helpers");
 const examples = @import("duckdb_v2_examples");
 const comptime_scalar_v2 = @import("comptime_scalar_v2");
@@ -27,7 +28,7 @@ const matmul = @import("matmul");
 const nethogs_trace = @import("nethogs_trace");
 
 export fn zig_ext_v2_poc_init_c_api_v2(input: *const v2.duckdb_v2_extension_input) callconv(.c) void {
-    if (!helpers.init(input, "v2.0.0")) return;
+    if (!helpers.init(input, build_options.duckdb_v2_version)) return;
 
     // DuckDB's own slot: see comptime_scalar_v2.register for why an uninitialised one is not an option.
     var err = (input.err orelse return).*;

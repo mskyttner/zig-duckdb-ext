@@ -88,6 +88,20 @@
             .hash = "N-V-__8AAHjSfATfl4KE0emz5vLpo7k7Y8fV6BF3bkzNnwCY",
             .lazy = true,
         },
+        // The real tagged v2.0.1 release's own CLI — see docs/rationale/0010's 2026-12-03
+        // addendum: these exist so `verify-dist-v2-v2-0-1` can install and run the real
+        // v2.0.1-targeted dist artifacts against the actual v2.0.1 engine, the same way
+        // `duckdb_cli_v2_linux_*` above do for v2.0.0's `verify-dist-v2`.
+        .duckdb_cli_v2_0_1_linux_amd64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz",
+            .hash = "N-V-__8AAMD4pwT-nO1yjTEcKEx8iVLze3N3B_5CF97po7z_",
+            .lazy = true,
+        },
+        .duckdb_cli_v2_0_1_linux_arm64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64.tar.gz",
+            .hash = "N-V-__8AAFgrgAS2I3wgD-bNRjzcBb3cwfMZV-lpynEXtu2a",
+            .lazy = true,
+        },
         // Version-pinned, content-hashed vendored DuckDB C API headers —
         // replaces the plain committed `duckdb_capi/*.h` files, which had
         // no recorded provenance (confirmed, 2026-10-13: byte-for-byte
@@ -209,8 +223,52 @@
         // pulling this in, so nothing else is affected if it fails to fetch or build. Pinned to
         // main's HEAD at the time this was added (no tagged release covers Zig 0.17 yet).
         .zio = .{
-            .url = "git+https://github.com/lalinsky/zio#e6e7b546f135bf50a3757f78994fd7edfa2fac60",
-            .hash = "zio-0.19.0-xHbVVBk2LQC-Vxp1X6o0y0rI0qGck1Uy2ctsd-kQoHR8",
+            .url = "git+https://github.com/lalinsky/zio#26934426d5fbaa5dd24c2c714489eb6aab865df0",
+            .hash = "zio-0.20.1-xHbVVCmXLwCWrn4yiFMacG6NBMnmmn9TWcgZ82_SC1FR",
+            .lazy = true,
+        },
+        // Parquet reader/writer (chicagobuss/zpq), needed only by the v2-poc
+        // `zig_v2_read_parquet` demo (src/ext/init_v2_poc_zpq.zig). Only
+        // `core.parquet`/`core.filter` are used (footer parsing, per-column-
+        // chunk decode, row-group pruning) — confirmed live that this
+        // never pulls in zpq's own `core.scan` aggregate-pipeline worker
+        // pool or its `io.*` surface (S3/TLS/epoll): `io.tls`'s
+        // `@import("boring_tls")` is only reached if something actually
+        // dereferences `zpq.io.*`, which this demo never does, so the
+        // fetched `boring_tls`/BoringSSL dependency sits in the package
+        // cache unbuilt (checked: no BoringSSL object files compile).
+        // `lazy = true`, same full-isolation reasoning as `zignal`/`zigcv`/
+        // `zio` above. Pinned to `main`'s HEAD at the time this was added
+        // (zpq has no tagged release yet). Bumped 2026-11-25 to zpq 0.6.0
+        // (19df9f3): its own `build.zig.zon` now requires Zig 0.17.1
+        // (`minimum_zig_version`), and its `build.zig` loosened its exact-
+        // version gate from "must be exactly 0.17.0" to "any stable 0.17.x
+        // release" — so this lazy dependency now needs 0.17.1, specifically
+        // when a step that actually pulls it in (`v2-poc-zpq`/
+        // `test-v2-poc-zpq`) is built; confirmed both still pass clean
+        // under 0.17.1, with no code changes needed on this project's side.
+        // Everything else in this project (plain `zig build`/`zig build
+        // test`, which never touch this lazy dependency) still builds and
+        // tests clean under 0.17.0 too — checked both ways before trusting
+        // this, not assumed.
+        .zpq = .{
+            .url = "git+https://github.com/chicagobuss/zpq#19df9f3ce1f4f38a40cb828d679fd0abcd679daa",
+            .hash = "zpq-0.6.0-LzbMxCFA0QEOjDR0U-62aUeWrH7VBg7eDAVDF8UBfG1A",
+            .lazy = true,
+        },
+        .zarrow = .{
+            .url = "git+https://github.com/tylitianrui/zarrow?ref=master#7218b804b4ba0cdd8ac0d038a9d1e7cc916e6760",
+            .hash = "zarrow-0.0.2-I8BLE0uOTgDQAtAvsgOOCmJgZu10cSYsaqPgFSjXyGe7",
+            .lazy = true,
+        },
+        // Csv whose header row carries a type/index/partition map (jangorecki/zsv), needed only
+        // by the v2-poc `zig_v2_read_zsv` demo (src/ext/init_v2_poc_zsv.zig). Exposes a real
+        // Zig module (`addModule("zsv", ...)`, not just a C shim), MIT-licensed. `lazy = true`,
+        // same full-isolation reasoning as `zignal`/`zigcv`/`zio`/`zpq` above. Pinned to
+        // `master`'s HEAD at the time this was added (no tagged release yet).
+        .zsv = .{
+            .url = "git+https://codeberg.org/jangorecki/zsv#6bc167977851ad09442ea577cbc7650b41d6b2ad",
+            .hash = "N-V-__8AAJ0qAQBJUbjA2uLu5W5f-1CJGoeRAEl-ka8QBi4D",
             .lazy = true,
         },
     },
