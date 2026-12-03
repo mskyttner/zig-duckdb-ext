@@ -97,8 +97,21 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The generated bindings and their parity tests mention every function by construction.
+/// `_v2_0_1` is another real DuckDB version's generated bindings (same generator, a different
+/// `-Dv2-api-spec=`, kept alongside the default v2.0.0 ones rather than replacing them — see
+/// `build.zig`'s `v2-poc-zsv-v2-0-1` step) — same reasoning applies.
 fn isGenerated(base: []const u8) bool {
-    const generated = [_][]const u8{ "duckdb_v2_types.zig", "duckdb_v2_static.zig", "duckdb_v2_dynamic.zig", "duckdb_v2_static_parity.zig", "duckdb_v2_dynamic_parity.zig", "duckdb_v2_parity_util.zig" };
+    const generated = [_][]const u8{
+        "duckdb_v2_types.zig",
+        "duckdb_v2_static.zig",
+        "duckdb_v2_dynamic.zig",
+        "duckdb_v2_static_parity.zig",
+        "duckdb_v2_dynamic_parity.zig",
+        "duckdb_v2_parity_util.zig",
+        "duckdb_v2_types_v2_0_1.zig",
+        "duckdb_v2_static_v2_0_1.zig",
+        "duckdb_v2_dynamic_v2_0_1.zig",
+    };
     for (generated) |g| if (std.mem.eql(u8, base, g)) return true;
     return false;
 }
