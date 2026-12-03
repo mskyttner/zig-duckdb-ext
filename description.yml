@@ -26,7 +26,10 @@ extension:
     A DuckDB extension written in Zig, demonstrating scalar and table
     functions over the v1 C extension API, with a parallel port to
     DuckDB 2.0's C API (released 2026-10-21; its C API surface remains
-    lifecycle-unstable per DuckDB's own metadata).
+    lifecycle-unstable per DuckDB's own metadata, which already changed
+    shape once between the v2.0.0 and v2.0.1 releases). The v2 port is
+    built and published against both versions from separately generated
+    bindings, not a single build reused across both.
   version: 0.1.0
   language: Zig
   build: zig
@@ -51,4 +54,7 @@ docs:
     registration boilerplate from plain per-row Zig functions. A
     parallel port to DuckDB 2.0's C API lives on this same repository's
     main branch, and is also published as a separate, self-signed
-    extension repository.
+    extension repository. Published for both the v2.0.0 and v2.0.1
+    DuckDB releases side by side, under a version subdirectory each,
+    since the two engines' C API vtables differ in field layout and
+    each needs its own generated bindings.

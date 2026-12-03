@@ -67,6 +67,21 @@ fn duckdbV2CliLazyPath(b: *std.Build) ?std.Build.LazyPath {
     return dep.path("duckdb");
 }
 
+/// Same as `duckdbV2CliLazyPath`, but the real v2.0.1 CLI (see docs/rationale/0010's
+/// 2026-12-03 addendum) — used by `verify-dist-v2-v2-0-1` to install and run the v2.0.1-
+/// targeted dist artifacts against the actual v2.0.1 engine, not the v2.0.0 one.
+fn duckdbV2_0_1CliLazyPath(b: *std.Build) ?std.Build.LazyPath {
+    const host_platform = duckdbPlatformString(b.graph.host);
+    const dep_name = if (std.mem.eql(u8, host_platform, "linux_amd64"))
+        "duckdb_cli_v2_0_1_linux_amd64"
+    else if (std.mem.eql(u8, host_platform, "linux_arm64"))
+        "duckdb_cli_v2_0_1_linux_arm64"
+    else
+        return null;
+    const dep = b.lazyDependency(dep_name, .{}) orelse return null;
+    return dep.path("duckdb");
+}
+
 /// Escape a string for embedding as a single-quoted SQL string literal
 /// (doubles any embedded single quotes). Used for `-D`-supplied values
 /// substituted into a `-c` command string handed to the DuckDB CLI.
@@ -422,11 +437,23 @@ fn addWasmEmscriptenBuild(
 /// The v2 extensions that are published.
 const V2Extension = enum { zig_ext_v2, zig_ext_cookbook };
 
-/// Cross-compile one of the v2 extensions for one target. The v2 bindings are plain Zig (no C header is translated),
-/// so, unlike `addCrossBuild`, nothing but the modules has to be made again for the target.
+/// Cross-compile one of the v2 extensions for one target, against one generated binding set
+/// (`bindings`: `src/lib/duckdb_v2_{types,dynamic}.zig` for v2.0.0,
+/// `src/lib/duckdb_v2_{types,dynamic}_v2_0_1.zig` for v2.0.1 — see docs/rationale/0010). The v2
+/// bindings are plain Zig (no C header is translated), so, unlike `addCrossBuild`, nothing but
+/// the modules has to be made again for the target. `duckdb_version` must agree with
+/// `bindings` — it's what gets stamped in the footer and requested from `get_api`, but doesn't
+/// by itself select which vtable shape this links against; passing one version's string with
+/// the other version's bindings would silently reproduce the exact bug docs/rationale/0010
+/// fixed, just for a cross-compiled target instead of the host one.
+const V2Bindings = struct { types: []const u8, dynamic: []const u8 };
+const v2_bindings_v2_0_0: V2Bindings = .{ .types = "src/lib/duckdb_v2_types.zig", .dynamic = "src/lib/duckdb_v2_dynamic.zig" };
+const v2_bindings_v2_0_1: V2Bindings = .{ .types = "src/lib/duckdb_v2_types_v2_0_1.zig", .dynamic = "src/lib/duckdb_v2_dynamic_v2_0_1.zig" };
+
 fn addV2CrossBuild(
     b: *std.Build,
     extension: V2Extension,
+    bindings: V2Bindings,
     duckdb_version: []const u8,
     extension_version: []const u8,
     optimize: std.builtin.OptimizeMode,
@@ -436,12 +463,12 @@ fn addV2CrossBuild(
     const platform = duckdbPlatformString(resolved_target);
 
     const types_mod = b.createModule(.{
-        .root_source_file = b.path("src/lib/duckdb_v2_types.zig"),
+        .root_source_file = b.path(bindings.types),
         .target = resolved_target,
         .optimize = optimize,
     });
     const dynamic_mod = b.createModule(.{
-        .root_source_file = b.path("src/lib/duckdb_v2_dynamic.zig"),
+        .root_source_file = b.path(bindings.dynamic),
         .target = resolved_target,
         .optimize = optimize,
         .imports = &.{.{ .name = "duckdb_v2_types", .module = types_mod }},
@@ -830,6 +857,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const duckdb_cli_v2 = duckdbV2CliLazyPath(b);
+    const duckdb_cli_v2_0_1 = duckdbV2_0_1CliLazyPath(b);
 
     // ── The v1 extension's own identity — configurable, mirroring
     // habedi/template-duckdb-extension-zig's `-Dextension-name=`/
@@ -2343,7 +2371,7 @@ pub fn build(b: *std.Build) void {
     for (cross_targets) |query| {
         const platform = duckdbPlatformString(b.resolveTargetQuery(query));
         for ([_]V2Extension{ .zig_ext_v2, .zig_ext_cookbook }) |extension| {
-            const output = addV2CrossBuild(b, extension, dist_version_v2, extension_version_v2, optimize, query);
+            const output = addV2CrossBuild(b, extension, v2_bindings_v2_0_0, dist_version_v2, extension_version_v2, optimize, query);
             const install = b.addInstallFile(output, b.fmt("lib-v2/{s}/{s}.duckdb_extension", .{ platform, @tagName(extension) }));
             cross_v2_step.dependOn(&install.step);
         }
@@ -2364,6 +2392,39 @@ pub fn build(b: *std.Build) void {
         run.addArg(@tagName(extension));
         run.addArg(dist_version_v2);
         dist_v2_step.dependOn(&run.step);
+    }
+
+    // ── the same two v2 extensions, cross-compiled against the real v2.0.1 API bindings
+    // instead (see docs/rationale/0010) — a second, independent tree, never replacing the
+    // v2.0.0 one above.
+    const cross_v2_v2_0_1_step = b.step("cross-v2-v2-0-1", "Cross-compile the v2 extensions against the real v2.0.1 API bindings, into zig-out/lib-v2/v2_0_1/<platform>/");
+    const dist_v2_v2_0_1_step = b.step("dist-v2-v2-0-1", "Cross-compile the v2 extensions against the real v2.0.1 API bindings, then arrange and gzip into dist/v2.0.1/<platform>/<name>.duckdb_extension.gz");
+    for (cross_targets) |query| {
+        const platform = duckdbPlatformString(b.resolveTargetQuery(query));
+        for ([_]V2Extension{ .zig_ext_v2, .zig_ext_cookbook }) |extension| {
+            const output = addV2CrossBuild(b, extension, v2_bindings_v2_0_1, "v2.0.1", extension_version_v2, optimize, query);
+            const install = b.addInstallFile(output, b.fmt("lib-v2/v2_0_1/{s}/{s}.duckdb_extension", .{ platform, @tagName(extension) }));
+            cross_v2_v2_0_1_step.dependOn(&install.step);
+        }
+    }
+    for ([_]V2Extension{ .zig_ext_v2, .zig_ext_cookbook }) |extension| {
+        const run = b.addRunArtifact(dist_tool);
+        run.step.dependOn(cross_v2_v2_0_1_step);
+        run.addArg("zig-out/lib-v2/v2_0_1");
+        run.addArg("dist");
+        run.addArg(@tagName(extension));
+        run.addArg("v2.0.1");
+        dist_v2_v2_0_1_step.dependOn(&run.step);
+    }
+    // Same script as `verify-dist-v2`: it reads `version()` off whatever CLI it's given and
+    // checks `dist/<that version>/` exists, so it needs no v2.0.1-specific changes — only a
+    // v2.0.1 CLI to hand it (run `dist-v2-v2-0-1` first).
+    const verify_dist_v2_v2_0_1_step = b.step("verify-dist-v2-v2-0-1", "Install the v2 extensions from dist/ into the pinned DuckDB v2.0.1 CLI and use them (run dist-v2-v2-0-1 first)");
+    {
+        const verify = b.addSystemCommand(&.{"tools/verify_dist_v2.sh"});
+        if (duckdb_cli_v2_0_1) |cli| verify.addFileArg(cli) else verify.addArg("duckdb");
+        verify.addArg("dist");
+        verify_dist_v2_v2_0_1_step.dependOn(&verify.step);
     }
 
     // ── Interactive session with the real v1 extension pre-loaded ────────
@@ -2581,6 +2642,48 @@ pub fn build(b: *std.Build) void {
         if (duckdb_cli_v2) |cli| verify_signed.addFileArg(cli) else verify_signed.addArg("duckdb");
         verify_signed.addArg("signing/zig-duckdb-ext-signing-key.pub");
         verify_dist_v2_signed_step.dependOn(&verify_signed.step);
+    }
+
+    // ── same signed tree, against the real v2.0.1 API bindings — see docs/rationale/0010's
+    // 2026-12-03 addendum. Reads `cross-v2-v2-0-1`'s output (zig-out/lib-v2/v2_0_1/<platform>/)
+    // instead of `cross-v2`'s, signs into a separate zig-out/lib-v2-signed/v2_0_1/<platform>/,
+    // and arranges into dist/signed/v2.0.1/ — never mixed with the v2.0.0 signed tree.
+    const dist_v2_v2_0_1_signed_step = b.step("dist-v2-v2-0-1-signed", "Cross-compile and sign the v2 extensions against the real v2.0.1 API bindings into dist/signed/v2.0.1/<platform>/<name>.duckdb_extension.gz (needs -Dsigning-key=<path>)");
+    if (signing_key_path) |key_path| {
+        for ([_]V2Extension{ .zig_ext_v2, .zig_ext_cookbook }) |extension| {
+            const ext_file_name = b.fmt("{s}.duckdb_extension", .{@tagName(extension)});
+            const run_dist_signed = b.addRunArtifact(dist_tool);
+            run_dist_signed.addArg("zig-out/lib-v2-signed/v2_0_1");
+            run_dist_signed.addArg("dist/signed");
+            run_dist_signed.addArg(@tagName(extension));
+            run_dist_signed.addArg("v2.0.1");
+
+            for (cross_targets) |query| {
+                const platform = duckdbPlatformString(b.resolveTargetQuery(query));
+                const signed_dir = b.fmt("zig-out/lib-v2-signed/v2_0_1/{s}", .{platform});
+
+                const make_signed_dir = b.addSystemCommand(&.{ "mkdir", "-p", signed_dir });
+                make_signed_dir.step.dependOn(cross_v2_v2_0_1_step);
+
+                const run_sign = b.addRunArtifact(sign_extension_exe);
+                run_sign.step.dependOn(&make_signed_dir.step);
+                run_sign.addArg("sign");
+                run_sign.addArg(b.fmt("zig-out/lib-v2/v2_0_1/{s}/{s}", .{ platform, ext_file_name }));
+                run_sign.addArg(key_path);
+                run_sign.addArg(b.fmt("{s}/{s}", .{ signed_dir, ext_file_name }));
+
+                run_dist_signed.step.dependOn(&run_sign.step);
+            }
+
+            dist_v2_v2_0_1_signed_step.dependOn(&run_dist_signed.step);
+        }
+    }
+    const verify_dist_v2_v2_0_1_signed_step = b.step("verify-dist-v2-v2-0-1-signed", "Install the signed v2 extensions from dist/signed/ into the pinned DuckDB v2.0.1 CLI via CREATE EXTENSION REPOSITORY, no -unsigned (run dist-v2-v2-0-1-signed first)");
+    {
+        const verify_signed = b.addSystemCommand(&.{"tools/verify_dist_v2_signed.sh"});
+        if (duckdb_cli_v2_0_1) |cli| verify_signed.addFileArg(cli) else verify_signed.addArg("duckdb");
+        verify_signed.addArg("signing/zig-duckdb-ext-signing-key.pub");
+        verify_dist_v2_v2_0_1_signed_step.dependOn(&verify_signed.step);
     }
 
     // ── SQL logic tests against the real v1 AND v2 extensions ─────────────

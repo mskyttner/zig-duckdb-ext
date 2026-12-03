@@ -95,12 +95,62 @@ version-specific instance.
 
 - **The three `wasm32-emscripten` v2-poc steps** (`init_v2_poc_matmul_wasm.zig`,
   `init_v2_poc_matmul_wasm_threads.zig`, `init_v2_poc_read_matrix_opfs_wasm_threads.zig`) were not given v2.0.1
-  siblings: they link with a real `emcc` from an activated emsdk, which is not available in the environment this
-  work was done in (`emcc` not on `PATH`). The native-only `addV2Lib` helper does not attempt to cover the wasm
-  recipe (`addWasmEmscriptenBuild`'s own `emcc`/SIDE_MODULE/metadata-tool chain) either — forcing a fit there
-  would not have simplified anything, since the wasm recipe's own per-target module-rebuilding (already visible
-  in `build.zig`'s "wasm-ext-v2-matmul-eh" block) is a different shape of repetition than the native one this ADR
-  addresses. A future pass with `emcc` available can extend the same `_v2_0_1`/`lib/v2_0_1/` naming convention to
-  those three once there's a reason to.
+  siblings. At the time this was written `emcc` wasn't available at all (not on `PATH`); a 2026-12-03 pass (see
+  `docs/rationale/0008`'s addendum of the same date) got a real pinned `emcc` working via a containerized emsdk,
+  so that's no longer the blocker — but the v2.0.1 dual-version siblings for these three steps still don't exist,
+  since that pass was about the `wasm_eh`→`wasm_base` platform-string rename, a separate concern from this ADR's
+  dual-DuckDB-version convention. The native-only `addV2Lib` helper does not attempt to cover the wasm recipe
+  (`addWasmEmscriptenBuild`'s own `emcc`/SIDE_MODULE/metadata-tool chain) either — forcing a fit there would not
+  have simplified anything, since the wasm recipe's own per-target module-rebuilding (already visible in
+  `build.zig`'s "wasm-ext-v2-matmul-eh" block) is a different shape of repetition than the native one this ADR
+  addresses. A future pass can extend the same `_v2_0_1`/`lib/v2_0_1/` naming convention to those three once
+  there's a reason to — `emcc` availability is no longer what's stopping it.
 - **A third DuckDB version.** Nothing here has been exercised beyond v2.0.0/v2.0.1; the convention is written to
   generalize, but only two points are on the line.
+
+## Addendum (2026-12-03): the release/dist pipeline also needed this, and didn't have it
+
+A question came up directly: if this branch merges, does the GitHub Actions release pipeline build v2.0.1
+artifacts too, or does something else need to change first? The answer was no on both the "automatically" half
+and the "nothing else needed" half, for two separate reasons:
+
+1. `ci.yml`/`ci-extended.yml`/`release.yml` only invoke `dist-v2`/`verify-dist-v2` (or `sqllogictest-v2-poc`),
+   never a `-v2-0-1` step. Nothing infers "there's a v2.0.1 variant now, build that too" — adding a build step in
+   `build.zig` doesn't make CI run it.
+2. More fundamentally, `dist-v2`/`cross-v2` (the actual release-packaging path, as opposed to this ADR's `-v2-0-1`
+   PoC-build steps) ran through `addV2CrossBuild`, which was hardcoded to the default (v2.0.0) binding modules
+   (`src/lib/duckdb_v2_types.zig`/`duckdb_v2_dynamic.zig`). Passing `-Ddist-version-v2=v2.0.1` to it would only
+   have changed the *stamped string*, not which bindings got linked — reproducing this exact ADR's bug for the
+   real, shipped extensions instead of the PoC one.
+
+Fixed point 2: `addV2CrossBuild` now takes a `V2Bindings{ types, dynamic }` pair instead of hardcoding the
+v2.0.0 paths, and a parallel `cross-v2-v2-0-1`/`dist-v2-v2-0-1` pair of steps was added alongside `cross-v2`/
+`dist-v2`, built the same way but passing `v2_bindings_v2_0_1` and `"v2.0.1"` instead. Verified: `zig build
+dist-v2-v2-0-1` cross-compiles and gzips both `zig_ext_v2`/`zig_ext_cookbook` for all 7 `cross_targets` into
+`dist/v2.0.1/<platform>/`, and the `linux_amd64` artifact loads and runs for real against the pinned
+`/home/markus/.duckdb/cli/2.0.1/duckdb` (`zig_hello`/`zig_add_numbers` both returned correct results, footer
+confirmed stamped `v2.0.1`/`linux_amd64`).
+
+Point 1 is now fixed too: `build.zig.zon` gained `duckdb_cli_v2_0_1_linux_{amd64,arm64}`, pinned the same way as
+the existing v2.0.0 entries (real tagged `v2.0.1` GitHub release assets, content hash via `zig fetch`); a
+`duckdbV2_0_1CliLazyPath` helper and `verify-dist-v2-v2-0-1` step reuse `tools/verify_dist_v2.sh` unmodified
+(it already reads `version()` off whatever CLI it's handed and checks `dist/<that version>/` exists, so a
+v2.0.1 CLI just works against the `dist/v2.0.1/` tree `dist-v2-v2-0-1` already produced — no script changes
+needed). `ci-extended.yml`'s `dist-v2` job now runs `dist-v2-v2-0-1`/`verify-dist-v2-v2-0-1` right after its
+v2.0.0 equivalents. Verified locally end to end: `zig build dist-v2-v2-0-1 && zig build verify-dist-v2-v2-0-1`
+installs both extensions from the tree into the real v2.0.1 CLI and runs them for real
+(`verify_dist_v2: PASSED`).
+
+`release.yml` was extended too, in a second pass once that separate choice was confirmed: `build` now also runs
+`dist-v2-v2-0-1` (unsigned) and, inside the existing signing step's secret-gated block, `dist-v2-v2-0-1-signed`
+— a parallel `V2Bindings`-based signed-tree step added alongside the existing `dist-v2-signed`, reading
+`cross-v2-v2-0-1`'s output instead of `cross-v2`'s and depositing into a separate
+`zig-out/lib-v2-signed/v2_0_1/` → `dist/signed/v2.0.1/`, never mixed with the v2.0.0 signed tree. Two new jobs,
+`verify-v2-0-1`/`verify-v2-0-1-signed`, mirror `verify-v2`/`verify-v2-signed` but fetch the real v2.0.1 CLI
+(`DUCKDB_V2_0_1_CLI_URL`) instead of the v2.0.0 one; `deploy` now waits on all four verify jobs, not two.
+Verified locally end to end before wiring the workflow: a real throwaway RSA key signed all 7 targets × 2
+extensions into `dist/signed/v2.0.1/`, and `tools/verify_dist_v2_signed.sh` against the real v2.0.1 CLI with
+no `-unsigned` passed (`CREATE EXTENSION REPOSITORY ... USING PUBLIC KEY`) — PASSED. So after this, a release
+tag publishes both `dist/v2.0.0/` and `dist/v2.0.1/` (and their signed counterparts) side by side under the
+same GitHub Pages tree; a v2.0.0 client and a v2.0.1 client each resolve their own matching subdirectory via
+DuckDB's own loader, with no workflow-side version dispatch needed.

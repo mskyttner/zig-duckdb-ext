@@ -87,6 +87,10 @@ jobs:
           exit 1
       - run: zig build dist-v2 -Doptimize=ReleaseSafe
       - run: zig build verify-dist-v2
+      # Same as above, against the real v2.0.1 API bindings and the real v2.0.1 CLI — see
+      # docs/rationale/0010's 2026-12-03 addendum.
+      - run: zig build dist-v2-v2-0-1 -Doptimize=ReleaseSafe
+      - run: zig build verify-dist-v2-v2-0-1
 
   # Builds the real wasm32-emscripten SIDE_MODULE and loads it for real inside the latest
   # "loadable" engine build from each of the two duckdb-wasm forks this project has verified

@@ -9,6 +9,12 @@ name: Release extension
 # against the published tree (after `SET allow_unsigned_extensions=true;`
 # — see that ADR for why v1's tree isn't signed).
 #
+# The v2 extensions are published TWICE: once against the real v2.0.0 API bindings
+# (dist/v2.0.0/), once against the real v2.0.1 API bindings (dist/v2.0.1/) — see
+# docs/rationale/0010_dual-duckdb-version-v2-poc-builds.md's 2026-12-03 addendum. A v2.0.0
+# client and a v2.0.1 client each `INSTALL`/`LOAD` from their own matching version
+# subdirectory automatically (DuckDB's own loader picks the directory, not this workflow).
+#
 # The v2 extensions are ALSO published a second time, signed, under dist/signed/ — if the
 # DUCKDB_EXT_SIGNING_KEY repo secret is set (an RSA-2048 private key PEM; the matching public key
 # is committed at signing/zig-duckdb-ext-signing-key.pub). That lets a v2.0+ client install with
@@ -66,6 +72,13 @@ env:
   DUCKDB_V2_VERSION: "v2.0.0"
   DUCKDB_V2_CLI_URL: "https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz"
   EXTENSION_VERSION_V2: "v0.1.0"
+  # A second, independent v2 tree, built against the real v2.0.1 API bindings (see
+  # docs/rationale/0010_dual-duckdb-version-v2-poc-builds.md) — published alongside the
+  # v2.0.0 one under dist/v2.0.1/ (and dist/signed/v2.0.1/), never replacing it. The two
+  # engine versions need two separately-shaped Zig bindings (vtable field insertion, not
+  # just a version bump), so this is not the same artifact under a different label.
+  DUCKDB_V2_0_1_VERSION: "v2.0.1"
+  DUCKDB_V2_0_1_CLI_URL: "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
 
 jobs:
   build:
@@ -101,6 +114,17 @@ jobs:
             -Dextension-version-v2="${EXTENSION_VERSION_V2}"
           find "dist/${DUCKDB_V2_VERSION}" -type f
 
+      # Same two extensions, against the real v2.0.1 API bindings instead — see
+      # docs/rationale/0010's 2026-12-03 addendum. "v2.0.1" is hardcoded inside
+      # `dist-v2-v2-0-1` itself (it's tied to the specific bindings it cross-compiles
+      # against, not a free `-Ddist-version-v2=` value), so there's no matching flag here.
+      - name: Cross-compile and package the v2 extensions against the real v2.0.1 API bindings
+        run: |
+          zig build dist-v2-v2-0-1 \
+            -Doptimize=ReleaseSafe \
+            -Dextension-version-v2="${EXTENSION_VERSION_V2}"
+          find "dist/${DUCKDB_V2_0_1_VERSION}" -type f
+
       # Second, signed copy of the v2 extensions, under dist/signed/ — see this file's own top
       # comment. The private key never appears in any log: it's written straight from the secrets
       # context into a 600-mode temp file via `printf`, never echoed, and removed once signing is
@@ -122,10 +146,14 @@ jobs:
             -Dsigning-key="$key_path" \
             -Ddist-version-v2="${DUCKDB_V2_VERSION}" \
             -Dextension-version-v2="${EXTENSION_VERSION_V2}"
+          zig build dist-v2-v2-0-1-signed \
+            -Dsigning-key="$key_path" \
+            -Dextension-version-v2="${EXTENSION_VERSION_V2}"
           rm -f "$key_path"
           mkdir -p dist/signed/.well-known
           cp signing/duckdb-extension-repo.json dist/signed/.well-known/duckdb-extension-repo.json
           find "dist/signed/${DUCKDB_V2_VERSION}" -type f
+          find "dist/signed/${DUCKDB_V2_0_1_VERSION}" -type f
 
       - name: Assemble the landing page and API docs alongside the extension repository
         run: |
@@ -167,6 +195,24 @@ jobs:
       - name: Install both extensions from the tree and use them
         run: tools/verify_dist_v2.sh "$RUNNER_TEMP/duckdb-v2/duckdb" dist
 
+  # Same, but against the real v2.0.1 CLI and the dist/v2.0.1/ tree instead.
+  verify-v2-0-1:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Fetch the DuckDB v2.0.1 CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb-v2-0-1"
+          curl -fsSL "${DUCKDB_V2_0_1_CLI_URL}" | tar -xz -C "$RUNNER_TEMP/duckdb-v2-0-1"
+          "$RUNNER_TEMP/duckdb-v2-0-1/duckdb" --version
+      - name: Install both extensions from the tree and use them
+        run: tools/verify_dist_v2.sh "$RUNNER_TEMP/duckdb-v2-0-1/duckdb" dist
+
   # Same, but through the SIGNED repository path (CREATE EXTENSION REPOSITORY ... USING PUBLIC
   # KEY / LOAD ... FROM, no -unsigned) — see tools/verify_dist_v2_signed.sh. No-ops cleanly if
   # dist/signed doesn't exist (the signing secret wasn't set in the build job), so this job always
@@ -193,8 +239,31 @@ jobs:
           fi
           tools/verify_dist_v2_signed.sh "$RUNNER_TEMP/duckdb-v2/duckdb" signing/zig-duckdb-ext-signing-key.pub dist/signed
 
+  # Same signed-repository check, against the real v2.0.1 CLI and dist/signed/v2.0.1/.
+  verify-v2-0-1-signed:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Fetch the DuckDB v2.0.1 CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb-v2-0-1"
+          curl -fsSL "${DUCKDB_V2_0_1_CLI_URL}" | tar -xz -C "$RUNNER_TEMP/duckdb-v2-0-1"
+          "$RUNNER_TEMP/duckdb-v2-0-1/duckdb" --version
+      - name: Install both signed extensions via CREATE EXTENSION REPOSITORY, no -unsigned
+        run: |
+          if [ ! -d "dist/signed" ]; then
+            echo "dist/signed does not exist (DUCKDB_EXT_SIGNING_KEY secret not set) — nothing to verify"
+            exit 0
+          fi
+          tools/verify_dist_v2_signed.sh "$RUNNER_TEMP/duckdb-v2-0-1/duckdb" signing/zig-duckdb-ext-signing-key.pub dist/signed
+
   deploy:
-    needs: [build, verify-v2, verify-v2-signed]
+    needs: [build, verify-v2, verify-v2-0-1, verify-v2-signed, verify-v2-0-1-signed]
     if: github.event_name != 'workflow_dispatch' || inputs.publish
     runs-on: ubuntu-latest
     environment:
