@@ -84,7 +84,7 @@ const MatmulParallelCt = comptime_scalar_v2.FunctionNamed("zig_v2_matmul_paralle
 /// `init_v2_poc_matmul_wasm.zig`) specifically so it's a fair single-vs-parallel baseline:
 /// DuckDB's own loader checks an extension's footer `platform` field against the connecting
 /// engine's own platform and refuses a mismatch (confirmed live — not just descriptive
-/// metadata, as it first appeared) — a `wasm_eh`-stamped module can't be loaded by a
+/// metadata, as it first appeared) — a `wasm_base` (née `wasm_eh`)-stamped module can't be loaded by a
 /// `wasm_threads` engine at all, so comparing the two kernels needs both inside one module
 /// built for the one platform actually being connected to.
 const MatmulCt = comptime_scalar_v2.FunctionNamed("zig_v2_matmul_ct", struct {

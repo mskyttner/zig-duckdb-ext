@@ -135,7 +135,9 @@ jobs:
             repo: duckdb/duckdb-wasm
             emsdk_version: "6.0.9"
             wasm_step: "wasm-ext-eh"
-            platform: "wasm_eh"
+            # Installed under lib/wasm_base/, not lib/wasm_eh/: duckdb-wasm 2.0's stable docs
+            # name this platform's string "wasm_base" (see build.zig's WasmVariant doc comment).
+            platform: "wasm_base"
             allow_failure: true
     steps:
       - uses: actions/checkout@v4

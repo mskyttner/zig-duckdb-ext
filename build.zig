@@ -221,6 +221,16 @@ fn addCrossBuild(
 /// (`DUCKDB_EXPLICIT_PLATFORM`), the Zig wasm CPU feature set needed to link against that
 /// platform's `wasm-opt`/`emcc` without a feature mismatch, and the extra `emcc` link flags that
 /// platform's own CMake passes.
+///
+/// **Platform string update, 2026-12-03** (see docs/rationale/0008's dated addendum): DuckDB's
+/// own docs for the stable 2.0 release (duckdb.org/docs/2.0/clients/wasm/instantiation) name the
+/// JS-API bundles `base` and `threads`, not `eh`/`coi`/`mvp`, and say the extension platform
+/// strings those bundles load are `wasm_base` and `wasm_threads` — `mvp` isn't mentioned at all
+/// (removed). `.eh`'s own `platform()` now returns `"wasm_base"` to match; `.coi`/`.eh_threads`
+/// needed no change (`wasm_threads` was already the right string either way). The Zig enum tags
+/// themselves (`eh`, `coi`, `mvp`) are kept as historical identifiers — only the engine-facing
+/// string changed, confirmed via a real emsdk 6.0.9 container build (the same pin
+/// `wasm-ext-eh`/`wasm-ext-eh-threads` already used) rather than assumed from the docs alone.
 const WasmVariant = enum {
     mvp,
     coi,
@@ -231,7 +241,7 @@ const WasmVariant = enum {
         return switch (self) {
             .mvp => "wasm_mvp",
             .coi, .eh_threads => "wasm_threads",
-            .eh => "wasm_eh",
+            .eh => "wasm_base", // was "wasm_eh" — duckdb-wasm 2.0 renamed this bundle/platform to "base"
         };
     }
 
@@ -2030,10 +2040,12 @@ pub fn build(b: *std.Build) void {
 
     // ── "wasm-ext-eh" step: official duckdb-wasm's new default platform post-2.0.0-bump
     // (exceptions, no threads; see WasmVariant's own doc comment) — needs an emsdk 6.0.9
-    // emcc, the same -Demcc-path= mechanism as wasm-ext/wasm-ext-coi ─────────────────────
+    // emcc, the same -Demcc-path= mechanism as wasm-ext/wasm-ext-coi. Installed under
+    // lib/wasm_base/ (not lib/wasm_eh/): duckdb-wasm 2.0's stable docs name this platform's
+    // string "wasm_base", not "wasm_eh" — see WasmVariant's own doc comment.
     const wasm_ext_eh_output = addWasmEmscriptenBuild(b, translate_c_dep, duckdb_headers_v1_dep, build_options_mod, extension_name, dist_version, extension_version, emcc_path, .eh);
-    const install_wasm_ext_eh = b.addInstallFile(wasm_ext_eh_output, b.fmt("lib/wasm_eh/{s}.duckdb_extension.wasm", .{extension_name}));
-    const wasm_ext_eh_step = b.step("wasm-ext-eh", "Build the wasm32-emscripten SIDE_MODULE, eh (exceptions, no threads) platform (needs a real emcc on PATH or -Demcc-path=; see docs/v2-migration-plan.md's WASM section)");
+    const install_wasm_ext_eh = b.addInstallFile(wasm_ext_eh_output, b.fmt("lib/wasm_base/{s}.duckdb_extension.wasm", .{extension_name}));
+    const wasm_ext_eh_step = b.step("wasm-ext-eh", "Build the wasm32-emscripten SIDE_MODULE, eh/\"base\" (exceptions, no threads) platform, stamped wasm_base (needs a real emcc on PATH or -Demcc-path=; see docs/v2-migration-plan.md's WASM section)");
     wasm_ext_eh_step.dependOn(&install_wasm_ext_eh.step);
 
     // ── "wasm-ext-eh-threads" step: official duckdb-wasm's new threaded platform (same
@@ -2137,7 +2149,9 @@ pub fn build(b: *std.Build) void {
         wasm_v2_matmul_append.addArg(WasmVariant.eh.platform());
         const wasm_v2_matmul_output = wasm_v2_matmul_append.addOutputFileArg("zig_ext_v2_poc_matmul_wasm.duckdb_extension.wasm");
 
-        const install_wasm_v2_matmul = b.addInstallFile(wasm_v2_matmul_output, "lib/wasm_eh/zig_ext_v2_poc_matmul_wasm.duckdb_extension.wasm");
+        // lib/wasm_base/, matching WasmVariant.eh.platform()'s stamped string (was lib/wasm_eh/
+        // when that string was "wasm_eh" — see WasmVariant's own doc comment on the rename).
+        const install_wasm_v2_matmul = b.addInstallFile(wasm_v2_matmul_output, "lib/wasm_base/zig_ext_v2_poc_matmul_wasm.duckdb_extension.wasm");
         const wasm_v2_matmul_step = b.step("wasm-ext-v2-matmul-eh", "Build the first v2-ABI wasm32-emscripten SIDE_MODULE: matmul.zig's non-threaded kernels only (needs a real emcc on PATH or -Demcc-path=; see docs/rationale/0008's 'Can a v2-ABI extension be loaded' entry)");
         wasm_v2_matmul_step.dependOn(&install_wasm_v2_matmul.step);
     }

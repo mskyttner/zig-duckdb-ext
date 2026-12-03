@@ -121,7 +121,7 @@ test "parse extracts fields in the right order and detects signed/unsigned" {
     try std.testing.expect(!unsigned.isSigned());
 
     var fake_sig: [signature_size]u8 = @splat(0xAB);
-    const signed_footer = buildTestFooter("wasm_eh", "v2.0.0", "v0.0.0-poc", "C_STRUCT_UNSTABLE", fake_sig);
+    const signed_footer = buildTestFooter("wasm_base", "v2.0.0", "v0.0.0-poc", "C_STRUCT_UNSTABLE", fake_sig);
     const signed = try parse(&signed_footer);
     try std.testing.expect(signed.isSigned());
     try std.testing.expectEqualSlices(u8, &fake_sig, signed.signature);

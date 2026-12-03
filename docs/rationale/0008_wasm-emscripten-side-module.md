@@ -643,3 +643,61 @@ pointing that one specifier at a CDN ESM build stands in for the bundler here.
   codegen gap, not something specific to blocking. `simd_parallel_blocked`/
   `simd_parallel_blocked_mc` remain CLI-only for now (1.67ms/iter and 1.71ms/iter at 24
   threads respectively) until/unless a raw-thread rewrite ports them to wasm.
+
+## Addendum (2026-12-03): duckdb-wasm 2.0's stable docs rename `eh`/`coi`/`mvp` to `base`/`threads`
+
+DuckDB's stable 2.0 docs (duckdb.org/docs/2.0/clients/wasm/instantiation) describe the current,
+released `duckdb-wasm` JS API, not the `eh`/`eh_threads` PR this ADR tracked live back when it
+merged. They name exactly two bundles, `base` and `threads`, and say the extension platform
+strings those bundles load are `wasm_base` and `wasm_threads` — not `wasm_eh`/`wasm_mvp`/`wasm_coi`.
+Quoting the relevant bits: `base` "is single-threaded" and is the default; `threads` "needs...a
+cross-origin-isolated page" and must be opted in explicitly; `mvp` isn't mentioned anywhere on the
+page at all (confirming `WasmVariant`'s own doc comment that it was discontinued, not just
+deprioritized). The page also confirms, explicitly, what this project's own cross-origin-isolation
+work already found empirically: a threaded page needs `Cross-Origin-Opener-Policy: same-origin`
+and `Cross-Origin-Embedder-Policy: require-corp` headers, so the engine can expose
+`SharedArrayBuffer` and report `crossOriginIsolated`. It gives nothing new about `dlopen`,
+Emscripten pthread build flags (`PTHREAD_POOL_SIZE`, `SHARED_MEMORY`), or loading a *custom*
+(non-bundled) extension into a threaded instance — those remain open questions, not just
+undocumented here but genuinely absent from this particular page (the Deploy and Load Extensions
+pages it links to were not fetched as part of this pass and may have more).
+
+**Fixed**: `WasmVariant.eh`'s `platform()` now returns `"wasm_base"` (`.coi`/`.eh_threads`'s
+`"wasm_threads"` needed no change — that string was already correct either way). The Zig enum tag
+names (`eh`, `coi`, `mvp`) are kept as historical identifiers, matching this file's own established
+convention of keeping legacy names annotated rather than cascading a rename through every
+identifier that touches them; only the engine-facing string and the `lib/wasm_eh/` → `lib/wasm_base/`
+install paths (`wasm-ext-eh`'s own output, and `wasm-ext-v2-matmul-eh`'s, which already derived its
+stamped platform from `WasmVariant.eh.platform()` and so needed no logic change, just a matching
+install path) changed. `extension_doctor_main.zig`'s `known_platforms` list and
+`.github/workflows/ci-extended.yml`'s `wasm-verify` matrix (whose `platform` field is literally the
+`zig-out/lib/<platform>/` directory the Node/Playwright verify scripts read from) were updated to
+match — the CI one is a real functional fix, not just documentation, since a stale `"wasm_eh"`
+there would have pointed the verify step at a path the build no longer produces.
+
+**Verified, not just renamed on the strength of the docs page alone**: pulled the exact pinned
+`emscripten/emsdk:6.0.9` image (the same pin `wasm-ext-eh`/`wasm-ext-eh-threads` already used,
+confirmed via `emcc --version` inside the container) via `podman`, built both `wasm-ext-eh` and
+`wasm-ext-eh-threads` against it through a thin wrapper script shelling out to
+`podman run --rm --userns=keep-id -v $HOME:$HOME -w "$PWD" ... emcc "$@"` passed as `-Demcc-path=`
+— `--userns=keep-id` matters so the container writes output files owned by the host user, not
+root, and mounting `$HOME` (not just the repo) is needed because Zig's build graph passes paths
+under the repo *and* under `~/.cache/zig` (the global cache) to `emcc`. Both builds succeeded with
+exactly the warnings already documented elsewhere in this file (`PTHREAD_POOL_SIZE`/`USE_PTHREADS`
+deprecation notices for the threaded one); the resulting `.wasm`'s own footer was inspected
+directly (`strings` over its tail) and confirmed to carry `wasm_base`, not `wasm_eh`.
+
+**Reminder, worth stating plainly since it has bitten this project before (the whole "a module
+built with `6.0.12` fails against `3.1.71`" story earlier in this file)**: `haybarn-wasm` and
+`duckdb-wasm` are different projects with independently chosen Emscripten pins —
+`emscripten/emsdk:6.0.12` for `haybarn-wasm`'s `mvp`/`coi`, `emscripten/emsdk:6.0.9` for official
+`duckdb-wasm`'s `base`/`threads` (this ADR's `eh`/`eh_threads`). Building against the wrong one
+reproduces the exact `wasm-opt` feature-mismatch class of failure this file already hit twice.
+Pulling `emscripten/emsdk:latest` instead of a pinned tag would have risked a third, silent
+version drift; the container route only helps if the tag is pinned to match, not just "any emcc."
+
+Still open: whether `dlopen`-based extension loading works unmodified inside a `threads`-bundle
+instance the way it was confirmed for `eh_threads`/`coi` earlier in this file — this pass only
+confirmed the build and footer, not a live load against a real browser or Node engine (no engine
+build or browser was fetched this pass); and the Deploy/Load-Extensions pages this one links to,
+which may cover custom-extension-repository loading and Emscripten pthread flags more directly.

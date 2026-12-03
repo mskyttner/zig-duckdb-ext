@@ -8,7 +8,7 @@
 ///!
 ///! `MatmulNaiveCt`/`MatmulCt` only — not `MatmulBenchCt` (not registered at all here), which
 ///! calls `matmulSimdParallel`/`matmulSimdParallelBlocked` (real `std.Thread`/`std.Io.Group`
-///! dispatch): a first v2-wasm port targets the non-threaded `wasm_eh` platform on purpose,
+///! dispatch): a first v2-wasm port targets the non-threaded `wasm_base` (née `wasm_eh`) platform on purpose,
 ///! so threading isn't a second unknown stacked on the first.
 ///!
 ///! Uses `duckdb_v2_dynamic` (the "get_api" bindings — calls go through the function-pointer
@@ -33,7 +33,7 @@ const read_matrix_opfs_v2 = @import("read_matrix_opfs_v2");
 /// `list_return_max_elems` cap to run first. `threadlocal` compiles for a non-pthread wasm
 /// target too (there is exactly one logical thread when `-sUSE_PTHREADS` is never passed, so
 /// this degenerates to ordinary static storage) — not yet exercised with a real second
-/// thread here, since the `wasm_eh` platform this file targets has none.
+/// thread here, since the `wasm_base` (née `wasm_eh`) platform this file targets has none.
 threadlocal var matmul_scratch: [4096]f64 = undefined;
 
 fn matmulOutputSlice(mu: usize, nu: usize) ?[]f64 {
@@ -70,7 +70,7 @@ const MatmulCt = comptime_scalar_v2.FunctionNamed("zig_v2_matmul_ct", struct {
 /// the *parallel* blocked kernel still can't be ported here as-is — it would need the same
 /// `matmulSimdParallelRawThreads`-style raw-`std.Thread` rewrite the non-blocked parallel
 /// kernel already got, which hasn't been done for the blocked tiling). Single-threaded only,
-/// matching this module's `wasm_eh` (non-threaded) platform.
+/// matching this module's non-threaded `wasm_base` (née `wasm_eh`) platform.
 const MatmulBlockedCt = comptime_scalar_v2.FunctionNamed("zig_v2_matmul_blocked_ct", struct {
     fn eval(a: []const f64, b: []const f64, m: i64, k: i64, n: i64) []const f64 {
         const mu: usize = @intCast(@max(m, 0));
