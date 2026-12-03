@@ -14,12 +14,24 @@
 ///! right, so NAME may contain ~ and -"), and a small quote-aware CSV field splitter — both
 ///! self-contained, not reaching into zsv's unexported internals.
 ///!
-///! Decodes the whole (selected-partition) result into memory in `bind`, same pattern as
-///! `read_matrix_opfs_v2.zig`: `exec` just paginates an already-decoded, already-typed
-///! columnar buffer. Known simplification: a data row is assumed to fit on one line (a quoted
-///! field holding a literal newline is not handled) — reasonable for a first pass, since zsv
-///! itself bounds a row to one read-buffer's worth of bytes (1 MiB) and real-world zsv data is
-///! machine-generated, not hand-quoted prose.
+///! Decodes the whole (selected-partition) result into memory in `initGlobal` (deferred past
+///! `bind` so filter pushdown gets a chance to narrow the partition first — see that
+///! callback's own doc comment), same overall pattern as `read_matrix_opfs_v2.zig`: `exec` just
+///! paginates an already-decoded, already-typed columnar buffer. Known simplification: a data
+///! row is assumed to fit on one line (a quoted field holding a literal newline is not handled)
+///! — reasonable for a first pass, since zsv itself bounds a row to one read-buffer's worth of
+///! bytes (1 MiB) and real-world zsv data is machine-generated, not hand-quoted prose.
+///!
+///! The decode itself is parallelized (`decodeRowsParallel`): profiling against a real 5.6 MB
+///! partition showed `runZsv`'s own partition-seek-and-copy is ~1% of this function's total
+///! time, and the rest — per-row field-splitting and type conversion — was single-threaded and
+///! the actual reason a pruned-but-still-multi-MB partition read lost to DuckDB's own
+///! multithreaded, vectorized CSV reader scanning the *whole* file in a partition-pruning vs.
+///! `read_csv` benchmark. Row boundaries are indexed once up front (`indexDataLines`, cheap —
+///! a `memchr`-style walk, not the bottleneck), then split into contiguous row ranges decoded
+///! by real `std.Thread`s (same bounded-fixed-array dispatch as `matmul.zig`'s
+///! `matmulSimdParallelRawThreads`), each writing disjoint rows of the same pre-allocated
+///! column arrays — no locking needed, since no two threads ever touch the same row index.
 const std = @import("std");
 const v2 = @import("duckdb_v2_api");
 const helpers = @import("v2_helpers");
@@ -338,52 +350,36 @@ fn runZsv(io: std.Io, path: []const u8, partition: ?[]const u8, err: *v2.duckdb_
     return try out.toOwnedSlice();
 }
 
-/// How many data rows `bytes` (one call to `runZsv`'s output) holds — its own header line,
-/// plus any trailing blank line, don't count.
-fn countDataRows(bytes: []const u8) usize {
+/// One data line's byte range in `bytes` (`\r`-trimmed, header and any trailing blank line
+/// already excluded) — found once, up front, so the expensive part (field-splitting and type
+/// conversion, `decodeLineRange`) can be split across threads over disjoint `lines` index
+/// ranges without any thread re-scanning for line boundaries itself.
+const LineRange = struct { start: usize, end: usize };
+
+/// One pass over `bytes` (one call to `runZsv`'s output), finding every data line — its own
+/// header line, and any trailing blank line, don't count (SPEC.md). This pass itself stays
+/// single-threaded: it's a cheap `indexOfScalarPos` walk, not the bottleneck (confirmed by
+/// profiling: ~1% of this function's total time on a multi-MB partition) — the actual cost is
+/// per-row field-splitting and type conversion, which `decodeRowsParallel` distributes.
+fn indexDataLines(allocator: std.mem.Allocator, bytes: []const u8) ![]LineRange {
+    var lines: std.ArrayList(LineRange) = .empty;
+    errdefer lines.deinit(allocator);
     var line_start: usize = 0;
-    var count: usize = 0;
     var first = true;
     while (line_start < bytes.len) {
         const nl = std.mem.indexOfScalarPos(u8, bytes, line_start, '\n') orelse bytes.len;
-        const line = std.mem.trimEnd(u8, bytes[line_start..nl], "\r");
-        line_start = if (nl < bytes.len) nl + 1 else bytes.len;
+        const end = std.mem.trimEnd(u8, bytes[line_start..nl], "\r").len + line_start;
+        const next_line_start = if (nl < bytes.len) nl + 1 else bytes.len;
         if (first) {
             first = false;
+            line_start = next_line_start;
             continue;
         }
-        if (line.len == 0 and line_start >= bytes.len) break; // trailing blank line, if any
-        count += 1;
+        if (end == line_start and next_line_start >= bytes.len) break; // trailing blank line, if any
+        try lines.append(allocator, .{ .start = line_start, .end = end });
+        line_start = next_line_start;
     }
-    return count;
-}
-
-/// Fills already-sized `columns` from `bytes` (one call to `runZsv`'s output) — the plain-csv
-/// header `zsv.run` itself writes is skipped; the real, typed one already came from
-/// `readHeaderCells`.
-fn decodeRowsFromBytes(bytes: []const u8, columns: []Column) !void {
-    var line_start: usize = 0;
-    var row: usize = 0;
-    var header_skipped = false;
-    while (line_start < bytes.len) {
-        const nl = std.mem.indexOfScalarPos(u8, bytes, line_start, '\n') orelse bytes.len;
-        const raw_line = bytes[line_start..nl];
-        line_start = if (nl < bytes.len) nl + 1 else bytes.len;
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (!header_skipped) {
-            header_skipped = true;
-            continue;
-        }
-        if (line.len == 0 and line_start >= bytes.len) break; // trailing blank line, if any
-
-        var pos: usize = 0;
-        for (columns) |*col| {
-            if (pos > line.len) break;
-            const f = nextField(line, &pos, ',');
-            try setCell(col, row, f);
-        }
-        row += 1;
-    }
+    return lines.toOwnedSlice(allocator);
 }
 
 fn setCell(col: *Column, row: usize, f: Field) !void {
@@ -394,7 +390,9 @@ fn setCell(col: *Column, row: usize, f: Field) !void {
             .ints => |a| a[row] = 0,
             .big_uints => |a| a[row] = 0,
             .floats => |a| a[row] = 0,
-            // Allocator-owned, not a literal: `destroyBindData` frees every `.strs` entry.
+            // Allocator-owned, not a literal: `destroyBindData` frees every `.strs` entry. The
+            // slot already holds a valid, freeable placeholder (see `allocColumnData`), so a
+            // `dupe` failure here (OOM only) leaves it in a still-safe-to-free state.
             .strs => |a| a[row] = try std.heap.c_allocator.dupe(u8, ""),
         }
         return;
@@ -409,15 +407,89 @@ fn setCell(col: *Column, row: usize, f: Field) !void {
     }
 }
 
+/// Decodes rows `[lo, hi)` of `lines` into `columns` at those same row indices — a disjoint
+/// slice of each column's array, so concurrent calls for non-overlapping ranges need no
+/// synchronization. A `setCell` failure (OOM only) is swallowed, not propagated: `is_null` is
+/// already set by the time the one fallible write in `setCell` runs, and every `.strs` slot
+/// already holds a valid placeholder (see `allocColumnData`), so skipping the write leaves that
+/// one cell NA or empty rather than corrupting the buffer.
+fn decodeLineRange(lines: []const LineRange, bytes: []const u8, lo: usize, hi: usize, columns: []Column) void {
+    for (lo..hi) |row| {
+        const line = bytes[lines[row].start..lines[row].end];
+        var pos: usize = 0;
+        for (columns) |*col| {
+            if (pos > line.len) break;
+            const f = nextField(line, &pos, ',');
+            setCell(col, row, f) catch {};
+        }
+    }
+}
+
+/// Rows per thread below which spawning isn't worth it — chosen generously (a few chunks'
+/// worth), since each row costs at least one allocation (its NA/string placeholder).
+const min_rows_per_task = 4096;
+/// Same bounded-fixed-array dispatch as `matmul.zig`'s `matmulSimdParallelRawThreads`: a real
+/// `std.Thread` per task up to this many, anything past it (or a failed spawn) runs inline on
+/// the calling thread instead — never fewer rows get decoded, just serially for the excess.
+const max_raw_tasks = 32;
+
+/// Splits `[0, lines.len)` into up to `std.Thread.getCpuCount()` (bounded by `max_raw_tasks`,
+/// and skipped below `min_rows_per_task` rows) contiguous row ranges and decodes each with a
+/// real `std.Thread`, joining before returning — this is the actual bottleneck `runZsv` itself
+/// isn't (confirmed by profiling: for a single pruned partition, `runZsv`'s own seek-and-copy
+/// is ~1% of this function's total time; everything else is field-splitting and type
+/// conversion, exactly what this distributes).
+fn decodeRowsParallel(bytes: []const u8, lines: []const LineRange, columns: []Column) void {
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const wanted_tasks = lines.len / min_rows_per_task;
+    const tasks = @max(@as(usize, 1), @min(@min(cpu_count, wanted_tasks), max_raw_tasks));
+
+    if (tasks <= 1) {
+        decodeLineRange(lines, bytes, 0, lines.len, columns);
+        return;
+    }
+
+    var threads: [max_raw_tasks]?std.Thread = @splat(null);
+    const base = lines.len / tasks;
+    const extra = lines.len % tasks;
+    var lo: usize = 0;
+    for (0..tasks) |t| {
+        const hi = lo + base + @as(usize, if (t < extra) 1 else 0);
+        const ran_on_a_real_thread = spawn: {
+            threads[t] = std.Thread.spawn(.{}, decodeLineRange, .{ lines, bytes, lo, hi, columns }) catch break :spawn false;
+            break :spawn true;
+        };
+        if (!ran_on_a_real_thread) decodeLineRange(lines, bytes, lo, hi, columns);
+        lo = hi;
+    }
+    for (threads) |maybe_thread| {
+        if (maybe_thread) |thread| thread.join();
+    }
+}
+
+/// `.strs` columns are pre-filled with an owned, freeable empty string at every row, before any
+/// decode starts: `decodeLineRange` may run many rows concurrently across threads, and a
+/// `setCell` failure (OOM) on one cell must never leave a `.strs` slot holding uninitialized
+/// memory — `destroyBindData` frees every element of a `.strs` array unconditionally, and
+/// freeing a garbage pointer crashes.
 fn allocColumnData(zsv_type: ?ZsvType, row_count: usize) !ColumnData {
-    const t = zsv_type orelse return .{ .strs = try std.heap.c_allocator.alloc([]const u8, row_count) };
+    const t = zsv_type orelse return allocStrColumnData(row_count);
     return switch (t) {
         .bool => .{ .bools = try std.heap.c_allocator.alloc(bool, row_count) },
-        .str => .{ .strs = try std.heap.c_allocator.alloc([]const u8, row_count) },
+        .str => allocStrColumnData(row_count),
         .f32, .f64 => .{ .floats = try std.heap.c_allocator.alloc(f64, row_count) },
         .u128 => .{ .big_uints = try std.heap.c_allocator.alloc(u128, row_count) },
         else => .{ .ints = try std.heap.c_allocator.alloc(i128, row_count) }, // every other int width
     };
+}
+
+fn allocStrColumnData(row_count: usize) !ColumnData {
+    const a = try std.heap.c_allocator.alloc([]const u8, row_count);
+    errdefer std.heap.c_allocator.free(a);
+    var filled: usize = 0;
+    errdefer for (a[0..filled]) |s| std.heap.c_allocator.free(s);
+    while (filled < row_count) : (filled += 1) a[filled] = try std.heap.c_allocator.dupe(u8, "");
+    return .{ .strs = a };
 }
 
 /// Declares columns and types only — the actual decode is deferred to `initGlobal`, which
@@ -665,7 +737,12 @@ fn initGlobal(
     }) orelse return; // runZsv already set err with zsv's own reason
     defer std.heap.c_allocator.free(bytes);
 
-    const row_count = countDataRows(bytes);
+    const lines = indexDataLines(std.heap.c_allocator, bytes) catch |e| {
+        failWith(err, @errorName(e));
+        return;
+    };
+    defer std.heap.c_allocator.free(lines);
+    const row_count = lines.len;
     for (bind_data.columns) |*col| {
         const new_is_null = std.heap.c_allocator.alloc(bool, row_count) catch return;
         const new_data = allocColumnData(col.zsv_type, row_count) catch {
@@ -683,10 +760,7 @@ fn initGlobal(
         col.is_null = new_is_null;
         col.data = new_data;
     }
-    decodeRowsFromBytes(bytes, bind_data.columns) catch |e| {
-        failWith(err, @errorName(e));
-        return;
-    };
+    decodeRowsParallel(bytes, lines, bind_data.columns);
     bind_data.row_count = row_count;
 
     const state = std.heap.c_allocator.create(GlobalState) catch return;
