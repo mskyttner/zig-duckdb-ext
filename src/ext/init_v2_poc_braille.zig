@@ -33,6 +33,7 @@
 ///!   bare identifier.
 const std = @import("std");
 const v2 = @import("duckdb_v2_api");
+const build_options = @import("build_options");
 const helpers = @import("v2_helpers");
 const comptime_scalar_v2 = @import("comptime_scalar_v2");
 const comptime_table_v2 = @import("comptime_table_v2");
@@ -154,7 +155,7 @@ fn braillereplacementScanCallback(info: v2.duckdb_v2_replacement_scan_info_handl
 }
 
 export fn zig_ext_v2_poc_braille_init_c_api_v2(input: *const v2.duckdb_v2_extension_input) callconv(.c) void {
-    if (!helpers.init(input, "v2.0.0")) return;
+    if (!helpers.init(input, build_options.duckdb_v2_version)) return;
     BrailleFromUrlCt.register(input) catch {};
     BrailleFromUrlTableCt.register(input) catch {};
     registerBrailleReplacementScan(input);

@@ -3,6 +3,7 @@
 ///!
 ///! Exports `zig_ext_cookbook_init_c_api_v2`, the name DuckDB's loader derives from the extension name.
 const v2 = @import("duckdb_v2_api");
+const build_options = @import("build_options");
 const helpers = @import("v2_helpers");
 const config_options = @import("../cookbook/config_options.zig");
 const scalar_callbacks = @import("../cookbook/scalar_callbacks.zig");
@@ -19,7 +20,7 @@ const macros = @import("../cookbook/macros.zig");
 const table_pushdown = @import("../cookbook/table_pushdown.zig");
 
 export fn zig_ext_cookbook_init_c_api_v2(input: *const v2.duckdb_v2_extension_input) callconv(.c) void {
-    if (!helpers.init(input, "v2.0.0")) return;
+    if (!helpers.init(input, build_options.duckdb_v2_version)) return;
 
     config_options.register(input) catch return;
     scalar_callbacks.register(input) catch return;

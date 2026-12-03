@@ -438,6 +438,12 @@ fn addV2CrossBuild(
     });
     const graph = v2Graph(b, resolved_target, optimize, dynamic_mod);
 
+    // Self-contained rather than threaded in from the caller: correct even if a future caller
+    // ever passes a `duckdb_version` other than `dist_version_v2` for one cross target.
+    const version_options = b.addOptions();
+    version_options.addOption([:0]const u8, "duckdb_v2_version", b.allocator.dupeSentinel(u8, duckdb_version, 0) catch @panic("OOM"));
+    const version_options_mod = version_options.createModule();
+
     const name = @tagName(extension);
     const lib = b.addLibrary(.{
         .linkage = .dynamic,
@@ -453,6 +459,7 @@ fn addV2CrossBuild(
     });
     lib.root_module.addImport("duckdb_v2_api", dynamic_mod);
     lib.root_module.addImport("v2_helpers", graph.helpers);
+    lib.root_module.addImport("build_options", version_options_mod);
     switch (extension) {
         .zig_ext_v2 => {
             lib.root_module.addImport("comptime_scalar_v2", graph.scalar);
@@ -796,12 +803,27 @@ pub fn build(b: *std.Build) void {
         "DuckDB client version directory for `dist` packaging (default: v1.5.6)",
     ) orelse "v1.5.6";
     // The same for the v2 extensions: the exact alpha, because the v2 API is only guaranteed for one DuckDB version.
+    // Originally just the `dist-v2` packaging directory's name; now also the one value every v2/v2-poc build step
+    // (ad-hoc `zig build v2-poc-*`/`ext-v2`/etc., not just `dist-v2`) stamps into its footer and requests from
+    // `get_api` — both must agree with whichever real DuckDB version the result will actually be loaded by (see
+    // `build_options`/`v2_version_options_mod` below, and each `init_v2_poc_*.zig`'s own `build_options.duckdb_v2_version`).
     const dist_version_v2 = b.option(
         []const u8,
         "dist-version-v2",
-        "DuckDB version the v2 extensions are built for: the directory `dist-v2` packages under and the version in their footer (default: v2.0.0)",
+        "DuckDB version the v2 extensions are built for and request from get_api: the directory `dist-v2` packages under, the version in their footer, and the version string compiled into every init file (default: v2.0.0)",
     ) orelse v2_duckdb_version;
     const extension_version_v2 = b.option([]const u8, "extension-version-v2", "Extension version recorded in the v2 extensions (default: v0.1.0)") orelse "v0.1.0";
+
+    // One compile-time string, `build_options.duckdb_v2_version`, that every v2/v2-poc init file's own
+    // `helpers.init(input, build_options.duckdb_v2_version)` call reads — replacing what used to be a literal
+    // `"v2.0.0"` hardcoded separately in each of those files (and in this file's own footer-stamping calls), two
+    // places a developer targeting a different DuckDB v2 release had to remember to keep in sync by hand.
+    const v2_version_options = b.addOptions();
+    // `helpers.init` needs a real C string (`[*:0]const u8`); `dist_version_v2` is a plain
+    // `[]const u8` (from `b.option`, which never promises a sentinel), so a null-terminated
+    // copy is made once here rather than asking every init file to do it.
+    v2_version_options.addOption([:0]const u8, "duckdb_v2_version", b.allocator.dupeSentinel(u8, dist_version_v2, 0) catch @panic("OOM"));
+    const v2_version_options_mod = v2_version_options.createModule();
 
     // `wasm-ext` step — see `addWasmEmscriptenBuild`'s doc comment for the full recipe.
     const emcc_path = b.option(
@@ -1140,6 +1162,7 @@ pub fn build(b: *std.Build) void {
     v2_poc_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
     v2_poc_lib.root_module.addImport("v2_values", v2_values_mod);
     v2_poc_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+    v2_poc_lib.root_module.addImport("build_options", v2_version_options_mod);
     v2_poc_lib.root_module.addImport("duckdb_v2_examples", duckdb_v2_examples_mod);
     v2_poc_lib.root_module.addImport("comptime_scalar_v2", comptime_scalar_v2_mod);
     v2_poc_lib.root_module.addImport("comptime_table_v2", comptime_table_v2_mod);
@@ -1163,7 +1186,7 @@ pub fn build(b: *std.Build) void {
     });
     const install_fake_nethogs = b.addInstallArtifact(fake_nethogs_exe, .{});
 
-    const v2_poc_output = addDuckdbExtensionMetadata(b, v2_poc_lib, "zig_ext_v2_poc", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+    const v2_poc_output = addDuckdbExtensionMetadata(b, v2_poc_lib, "zig_ext_v2_poc", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
 
     // ── Real, parallel v2 extension (zig_ext_v2) — migrated-off-v1
     // functions only (see src/ext/init_v2.zig); v1's real `zig_ext` target
@@ -1179,11 +1202,12 @@ pub fn build(b: *std.Build) void {
     });
     ext_v2_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
     ext_v2_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+    ext_v2_lib.root_module.addImport("build_options", v2_version_options_mod);
     ext_v2_lib.root_module.addImport("comptime_scalar_v2", comptime_scalar_v2_mod);
     ext_v2_lib.root_module.addImport("comptime_table_v2", comptime_table_v2_mod);
     ext_v2_lib.root_module.link_libc = true;
 
-    const ext_v2_output = addDuckdbExtensionMetadata(b, ext_v2_lib, "zig_ext_v2", v2_duckdb_version, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
+    const ext_v2_output = addDuckdbExtensionMetadata(b, ext_v2_lib, "zig_ext_v2", dist_version_v2, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
     const install_ext_v2 = b.addInstallFile(ext_v2_output, "lib/zig_ext_v2.duckdb_extension");
 
     const ext_v2_step = b.step("ext-v2", "Build the real, parallel v2 .duckdb_extension file");
@@ -1202,9 +1226,10 @@ pub fn build(b: *std.Build) void {
     });
     bad_ext_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
     bad_ext_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+    bad_ext_lib.root_module.addImport("build_options", v2_version_options_mod);
     bad_ext_lib.root_module.addImport("comptime_scalar_v2", comptime_scalar_v2_mod);
     bad_ext_lib.root_module.link_libc = true;
-    const bad_ext_output = addDuckdbExtensionMetadata(b, bad_ext_lib, "zig_ext_bad", v2_duckdb_version, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
+    const bad_ext_output = addDuckdbExtensionMetadata(b, bad_ext_lib, "zig_ext_bad", dist_version_v2, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
     {
         const run = std.Build.Step.Run.create(b, "load an extension whose registration fails");
         if (duckdb_cli_v2) |cli| run.addFileArg(cli) else run.addArg("duckdb");
@@ -1239,9 +1264,10 @@ pub fn build(b: *std.Build) void {
     });
     ext_cookbook_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
     ext_cookbook_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+    ext_cookbook_lib.root_module.addImport("build_options", v2_version_options_mod);
     ext_cookbook_lib.root_module.addImport("arrow", arrow_mod);
     ext_cookbook_lib.root_module.link_libc = true;
-    const ext_cookbook_output = addDuckdbExtensionMetadata(b, ext_cookbook_lib, "zig_ext_cookbook", v2_duckdb_version, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
+    const ext_cookbook_output = addDuckdbExtensionMetadata(b, ext_cookbook_lib, "zig_ext_cookbook", dist_version_v2, "v0.1.0", v2_abi_type, duckdbPlatformString(target));
     const install_ext_cookbook = b.addInstallFile(ext_cookbook_output, "lib/zig_ext_cookbook.duckdb_extension");
     const ext_cookbook_step = b.step("ext-cookbook", "Build the v2 cookbook .duckdb_extension file");
     ext_cookbook_step.dependOn(&install_ext_cookbook.step);
@@ -1297,7 +1323,7 @@ pub fn build(b: *std.Build) void {
     v2_gen_poc_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
     v2_gen_poc_lib.root_module.addImport("gen_hello", gen_hello_dynamic_mod);
     v2_gen_poc_lib.root_module.link_libc = true;
-    const v2_gen_poc_output = addDuckdbExtensionMetadata(b, v2_gen_poc_lib, "zig_ext_v2_gen_poc", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+    const v2_gen_poc_output = addDuckdbExtensionMetadata(b, v2_gen_poc_lib, "zig_ext_v2_gen_poc", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
 
     const v2_gen_poc_step = b.step("v2-gen-poc", "Build the generated-dynamic-bindings .duckdb_extension, load it in the pinned v2 CLI and call gen_hello()");
     {
@@ -1533,12 +1559,13 @@ pub fn build(b: *std.Build) void {
         });
         v2_poc_braille_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
         v2_poc_braille_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+        v2_poc_braille_lib.root_module.addImport("build_options", v2_version_options_mod);
         v2_poc_braille_lib.root_module.addImport("comptime_scalar_v2", comptime_scalar_v2_mod);
         v2_poc_braille_lib.root_module.addImport("comptime_table_v2", comptime_table_v2_mod);
         v2_poc_braille_lib.root_module.addImport("braille_image", braille_image_mod);
         v2_poc_braille_lib.root_module.link_libc = true;
 
-        const v2_poc_braille_output = addDuckdbExtensionMetadata(b, v2_poc_braille_lib, "zig_ext_v2_poc_braille", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+        const v2_poc_braille_output = addDuckdbExtensionMetadata(b, v2_poc_braille_lib, "zig_ext_v2_poc_braille", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
         const install_v2_poc_braille = b.addInstallFile(v2_poc_braille_output, "lib/zig_ext_v2_poc_braille.duckdb_extension");
 
         const v2_poc_braille_step = b.step("v2-poc-braille", "Build the image-to-braille-art v2 proof-of-concept .duckdb_extension file");
@@ -1583,11 +1610,12 @@ pub fn build(b: *std.Build) void {
             });
             v2_poc_stipple_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
             v2_poc_stipple_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+            v2_poc_stipple_lib.root_module.addImport("build_options", v2_version_options_mod);
             v2_poc_stipple_lib.root_module.addImport("comptime_scalar_v2", comptime_scalar_v2_mod);
             v2_poc_stipple_lib.root_module.addImport("stipple_image", stipple_image_mod);
             v2_poc_stipple_lib.root_module.link_libc = true;
 
-            const v2_poc_stipple_output = addDuckdbExtensionMetadata(b, v2_poc_stipple_lib, "zig_ext_v2_poc_stipple", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+            const v2_poc_stipple_output = addDuckdbExtensionMetadata(b, v2_poc_stipple_lib, "zig_ext_v2_poc_stipple", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
             const install_v2_poc_stipple = b.addInstallFile(v2_poc_stipple_output, "lib/zig_ext_v2_poc_stipple.duckdb_extension");
 
             const v2_poc_stipple_step = b.step("v2-poc-stipple", "Build the weighted-Voronoi-stippling v2 proof-of-concept .duckdb_extension file");
@@ -1639,10 +1667,11 @@ pub fn build(b: *std.Build) void {
         });
         v2_poc_zpq_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
         v2_poc_zpq_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+        v2_poc_zpq_lib.root_module.addImport("build_options", v2_version_options_mod);
         v2_poc_zpq_lib.root_module.addImport("zpq", zpq_dep.module("zpq"));
         v2_poc_zpq_lib.root_module.link_libc = true;
 
-        const v2_poc_zpq_output = addDuckdbExtensionMetadata(b, v2_poc_zpq_lib, "zig_ext_v2_poc_zpq", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+        const v2_poc_zpq_output = addDuckdbExtensionMetadata(b, v2_poc_zpq_lib, "zig_ext_v2_poc_zpq", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
         const install_v2_poc_zpq = b.addInstallFile(v2_poc_zpq_output, "lib/zig_ext_v2_poc_zpq.duckdb_extension");
 
         const v2_poc_zpq_step = b.step("v2-poc-zpq", "Build the zpq-backed read_parquet v2 proof-of-concept .duckdb_extension file");
@@ -1692,10 +1721,11 @@ pub fn build(b: *std.Build) void {
         });
         v2_poc_zsv_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
         v2_poc_zsv_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+        v2_poc_zsv_lib.root_module.addImport("build_options", v2_version_options_mod);
         v2_poc_zsv_lib.root_module.addImport("read_zsv_v2", read_zsv_v2_mod);
         v2_poc_zsv_lib.root_module.link_libc = true;
 
-        const v2_poc_zsv_output = addDuckdbExtensionMetadata(b, v2_poc_zsv_lib, "zig_ext_v2_poc_zsv", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+        const v2_poc_zsv_output = addDuckdbExtensionMetadata(b, v2_poc_zsv_lib, "zig_ext_v2_poc_zsv", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
         const install_v2_poc_zsv = b.addInstallFile(v2_poc_zsv_output, "lib/zig_ext_v2_poc_zsv.duckdb_extension");
 
         const v2_poc_zsv_step = b.step("v2-poc-zsv", "Build the zsv-backed read_zsv v2 proof-of-concept .duckdb_extension file");
@@ -1718,12 +1748,13 @@ pub fn build(b: *std.Build) void {
         });
         v2_poc_zio_lib.root_module.addImport("duckdb_v2_api", duckdb_v2_dynamic_mod);
         v2_poc_zio_lib.root_module.addImport("v2_helpers", v2_helpers_mod);
+        v2_poc_zio_lib.root_module.addImport("build_options", v2_version_options_mod);
         v2_poc_zio_lib.root_module.addImport("comptime_table_v2", comptime_table_v2_mod);
         v2_poc_zio_lib.root_module.addImport("matmul", matmul_mod);
         v2_poc_zio_lib.root_module.addImport("zio", zio_dep.module("zio"));
         v2_poc_zio_lib.root_module.link_libc = true;
 
-        const v2_poc_zio_output = addDuckdbExtensionMetadata(b, v2_poc_zio_lib, "zig_ext_v2_poc_zio", v2_duckdb_version, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
+        const v2_poc_zio_output = addDuckdbExtensionMetadata(b, v2_poc_zio_lib, "zig_ext_v2_poc_zio", dist_version_v2, "v0.0.0-poc", v2_abi_type, duckdbPlatformString(target));
         const install_v2_poc_zio = b.addInstallFile(v2_poc_zio_output, "lib/zig_ext_v2_poc_zio.duckdb_extension");
 
         const v2_poc_zio_step = b.step("v2-poc-zio", "Build the zio-vs-std.Io.Threaded matmul benchmark v2 proof-of-concept .duckdb_extension file");
@@ -1866,6 +1897,7 @@ pub fn build(b: *std.Build) void {
         });
         wasm_v2_matmul_lib.root_module.addImport("duckdb_v2_api", wasm_v2_duckdb_v2_dynamic_mod);
         wasm_v2_matmul_lib.root_module.addImport("v2_helpers", wasm_v2_graph.helpers);
+        wasm_v2_matmul_lib.root_module.addImport("build_options", v2_version_options_mod);
         wasm_v2_matmul_lib.root_module.addImport("comptime_scalar_v2", wasm_v2_graph.scalar);
         wasm_v2_matmul_lib.root_module.addImport("matmul", wasm_v2_matmul_mod);
         wasm_v2_matmul_lib.root_module.addImport("read_matrix_opfs_v2", wasm_v2_read_matrix_opfs_mod);
@@ -1888,7 +1920,7 @@ pub fn build(b: *std.Build) void {
         const wasm_v2_matmul_append = b.addRunArtifact(wasm_v2_matmul_metadata_tool);
         wasm_v2_matmul_append.addFileArg(wasm_v2_matmul_module);
         wasm_v2_matmul_append.addArg("zig_ext_v2_poc_matmul_wasm");
-        wasm_v2_matmul_append.addArg(v2_duckdb_version);
+        wasm_v2_matmul_append.addArg(dist_version_v2);
         wasm_v2_matmul_append.addArg("v0.0.0-poc");
         wasm_v2_matmul_append.addArg(v2_abi_type);
         wasm_v2_matmul_append.addArg(WasmVariant.eh.platform());
@@ -1953,6 +1985,7 @@ pub fn build(b: *std.Build) void {
         });
         wasm_v2_threads_matmul_lib.root_module.addImport("duckdb_v2_api", wasm_v2_threads_duckdb_v2_dynamic_mod);
         wasm_v2_threads_matmul_lib.root_module.addImport("v2_helpers", wasm_v2_threads_graph.helpers);
+        wasm_v2_threads_matmul_lib.root_module.addImport("build_options", v2_version_options_mod);
         wasm_v2_threads_matmul_lib.root_module.addImport("comptime_scalar_v2", wasm_v2_threads_graph.scalar);
         wasm_v2_threads_matmul_lib.root_module.addImport("matmul", wasm_v2_threads_matmul_mod);
         wasm_v2_threads_matmul_lib.root_module.addImport("read_opfs_head_v2", wasm_v2_threads_read_opfs_head_mod);
@@ -1978,7 +2011,7 @@ pub fn build(b: *std.Build) void {
         const wasm_v2_threads_matmul_append = b.addRunArtifact(wasm_v2_threads_matmul_metadata_tool);
         wasm_v2_threads_matmul_append.addFileArg(wasm_v2_threads_matmul_module);
         wasm_v2_threads_matmul_append.addArg("zig_ext_v2_poc_matmul_wasm_threads");
-        wasm_v2_threads_matmul_append.addArg(v2_duckdb_version);
+        wasm_v2_threads_matmul_append.addArg(dist_version_v2);
         wasm_v2_threads_matmul_append.addArg("v0.0.0-poc");
         wasm_v2_threads_matmul_append.addArg(v2_abi_type);
         wasm_v2_threads_matmul_append.addArg(WasmVariant.eh_threads.platform());
@@ -2026,6 +2059,7 @@ pub fn build(b: *std.Build) void {
         });
         wasm_v2_threads_loader_lib.root_module.addImport("duckdb_v2_api", wasm_v2_threads_duckdb_v2_dynamic_mod);
         wasm_v2_threads_loader_lib.root_module.addImport("v2_helpers", wasm_v2_threads_graph.helpers);
+        wasm_v2_threads_loader_lib.root_module.addImport("build_options", v2_version_options_mod);
         wasm_v2_threads_loader_lib.root_module.addImport("read_matrix_opfs_v2", wasm_v2_threads_read_matrix_opfs_mod);
 
         const wasm_v2_threads_loader_emcc = b.addSystemCommand(&.{emcc_path});
@@ -2046,7 +2080,7 @@ pub fn build(b: *std.Build) void {
         const wasm_v2_threads_loader_append = b.addRunArtifact(wasm_v2_threads_loader_metadata_tool);
         wasm_v2_threads_loader_append.addFileArg(wasm_v2_threads_loader_module);
         wasm_v2_threads_loader_append.addArg("zig_ext_v2_poc_read_matrix_opfs_wasm_threads");
-        wasm_v2_threads_loader_append.addArg(v2_duckdb_version);
+        wasm_v2_threads_loader_append.addArg(dist_version_v2);
         wasm_v2_threads_loader_append.addArg("v0.0.0-poc");
         wasm_v2_threads_loader_append.addArg(v2_abi_type);
         wasm_v2_threads_loader_append.addArg(WasmVariant.eh_threads.platform());

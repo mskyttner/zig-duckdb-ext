@@ -21,6 +21,7 @@
 ///! never something requiring the OS/Emscripten loader to resolve symbols against the host's
 ///! own exports, which is also why this needs no `-sMAIN_MODULE` setup on the engine side.
 const v2 = @import("duckdb_v2_api");
+const build_options = @import("build_options");
 const helpers = @import("v2_helpers");
 const comptime_scalar_v2 = @import("comptime_scalar_v2");
 const matmul = @import("matmul");
@@ -102,7 +103,7 @@ const MatmulNoopCt = comptime_scalar_v2.FunctionNamed("zig_v2_matmul_noop_ct", s
 }.eval, &.{ "a", "b", "m", "k", "n" });
 
 export fn zig_ext_v2_poc_matmul_wasm_init_c_api_v2(input: *const v2.duckdb_v2_extension_input) callconv(.c) void {
-    if (!helpers.init(input, "v2.0.0")) return;
+    if (!helpers.init(input, build_options.duckdb_v2_version)) return;
     MatmulNaiveCt.register(input) catch {};
     MatmulCt.register(input) catch {};
     MatmulBlockedCt.register(input) catch {};

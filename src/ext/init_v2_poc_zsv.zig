@@ -7,6 +7,7 @@
 ///! (no `partition`); call `zig_v2_read_zsv` directly for partition pruning.
 const std = @import("std");
 const v2 = @import("duckdb_v2_api");
+const build_options = @import("build_options");
 const helpers = @import("v2_helpers");
 const read_zsv_v2 = @import("read_zsv_v2");
 
@@ -49,7 +50,7 @@ fn zsvReplacementScanCallback(info: v2.duckdb_v2_replacement_scan_info_handle, c
 }
 
 export fn zig_ext_v2_poc_zsv_init_c_api_v2(input: *const v2.duckdb_v2_extension_input) callconv(.c) void {
-    if (!helpers.init(input, "v2.0.0")) return;
+    if (!helpers.init(input, build_options.duckdb_v2_version)) return;
     read_zsv_v2.register(input) catch {};
     registerZsvReplacementScan(input);
 }
